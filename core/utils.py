@@ -20,6 +20,19 @@ from .models import FileSystem, Disk, Partition
 # Setup logging
 logger = logging.getLogger(__name__)
 
+
+def configure_logging(debug: bool = False) -> None:
+    """Configure application-wide logging once per process."""
+    level = logging.DEBUG if debug else logging.INFO
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+        )
+    else:
+        root_logger.setLevel(level)
+
 def is_admin() -> bool:
     """Check if the application is running with administrator privileges."""
     try:

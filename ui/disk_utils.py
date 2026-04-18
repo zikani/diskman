@@ -3,6 +3,9 @@ import wmi
 from dataclasses import dataclass
 from typing import List, Optional
 import os
+import logging
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class DiskInfo:
@@ -87,8 +90,12 @@ class DiskManager:
                                         'percent': ps_usage.percent
                                     }
                                 except Exception as ps_e:
-                                    # This warning is more precise now
-                                    print(f"Warning: Could not get psutil usage for {mount_point} (DeviceID: {logical_disk_wmi.DeviceID}): {ps_e}")
+                                    logger.warning(
+                                        "Could not get psutil usage for %s (DeviceID: %s): %s",
+                                        mount_point,
+                                        logical_disk_wmi.DeviceID,
+                                        ps_e
+                                    )
                             
                             # Determine partition type and system status more safely
                             part_type = "Data"
@@ -220,7 +227,11 @@ class DiskManager:
                 
             except Exception as e:
                 # Log detailed error, but continue processing other disks
-                print(f"Error getting disk info for {physical_disk_wmi.Caption} (DeviceID: {physical_disk_wmi.DeviceID}): {e}")
+                logger.exception(
+                    "Error getting disk info for %s (DeviceID: %s)",
+                    physical_disk_wmi.Caption,
+                    physical_disk_wmi.DeviceID
+                )
                 continue
                 
         return disks
@@ -240,5 +251,5 @@ class DiskManager:
                 'percent': usage.percent
             }
         except Exception as e:
-            print(f"Error getting disk usage for {mount_point}: {str(e)}")
+            logger.warning("Error getting disk usage for %s: %s", mount_point, e)
             return {'total': 0, 'used': 0, 'free': 0, 'percent': 0}

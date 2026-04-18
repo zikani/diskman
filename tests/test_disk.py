@@ -1,61 +1,76 @@
-import sys
-import os
-import wmi
+import unittest
+from unittest.mock import patch
 
-# Add the parent directory to the Python path to allow relative imports
-# This is typically needed when running a submodule directly
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from ui.disk_utils import DiskManager
 
-# Import DiskManager from the ui.disk_utils module
-from ui.disk_utils import DiskManager, DiskInfo
 
-def run_disk_test():
-    """
-    Initializes DiskManager and prints detected disk information.
-    """
-    print("Attempting to detect physical disks...")
-    try:
-        disk_manager = DiskManager()
-        disks = disk_manager.get_physical_disks()
+class FakeLogicalDisk:
+    DeviceID = "C:"
+    FileSystem = "NTFS"
+    VolumeName = "System"
+    Description = "Local Fixed Disk"
+    DriveType = 3
+    SystemPartition = True
+    BootPartition = True
 
-        if disks:
-            print(f"\nFound {len(disks)} physical disk(s):\n")
-            for i, disk in enumerate(disks):
-                print(f"--- Disk {i} ---")
-                print(f"  Device: {disk.device}")
-                print(f"  Name: {disk.name}")
-                print(f"  Size: {disk.size_gb:.2f} GB ({disk.size_bytes} bytes)")
-                print(f"  Type: {disk.disk_type}")
-                print(f"  Status: {disk.status}")
-                print(f"  Interface: {disk.interface_type}")
-                print(f"  Serial: {disk.serial_number}")
-                print(f"  Model: {disk.model}")
-                print(f"  Partitions Count: {disk.partitions_count}")
-                
-                if disk.partitions:
-                    print(f"  Partitions ({len(disk.partitions)}):")
-                    for j, part in enumerate(disk.partitions):
-                        print(f"    - Partition {j}:")
-                        print(f"      Device: {part.get('device', 'N/A')}")
-                        print(f"      Label: {part.get('label', 'N/A')}")
-                        print(f"      Mount Point: {part.get('mount_point', 'N/A')}")
-                        print(f"      File System: {part.get('file_system', 'N/A')}")
-                        print(f"      Total: {part.get('total', 0) / (1024**3):.2f} GB")
-                        print(f"      Used: {part.get('used', 0) / (1024**3):.2f} GB")
-                        print(f"      Free: {part.get('free', 0) / (1024**3):.2f} GB")
-                        print(f"      Percent Used: {part.get('percent', 'N/A')}%")
-                        print(f"      Type: {part.get('type', 'N/A')}")
-                        print(f"      System: {part.get('system', False)}")
-                else:
-                    print("  No partitions found for this disk.")
-                print("-" * 20)
-        else:
-            print("No physical disks found by DiskManager.")
 
-    except Exception as e:
-        print(f"\nAn error occurred during disk detection: {e}")
-        print("Please ensure you have 'psutil' and 'wmi' (on Windows) installed:")
-        print("pip install psutil wmi")
+class FakePartition:
+    DeviceID = "Disk #0, Partition #1"
+    Size = "21474836480"
+    Caption = "Partition 1"
+    Description = "Installable File System"
+    PartitionType = 0x07
+
+    def associators(self, rel_name):
+        if rel_name == "Win32_LogicalDiskToPartition":
+            return [FakeLogicalDisk()]
+        return []
+
+
+class FakeDisk:
+    DeviceID = r"\\\\.\\PHYSICALDRIVE0"
+    Caption = "FakeDisk"
+    Size = str(50 * 1024 ** 3)
+    MediaType = "SSD"
+    Model = "Test SSD"
+    Status = "OK"
+    InterfaceType = "SATA"
+    SerialNumber = "ABC123"
+
+    def associators(self, rel_name):
+        if rel_name == "Win32_DiskDriveToDiskPartition":
+            return [FakePartition()]
+        return []
+
+
+class FakeWMI:
+    def Win32_DiskDrive(self):
+        return [FakeDisk()]
+
+
+class TestDiskDiscovery(unittest.TestCase):
+    @patch("ui.disk_utils.wmi.WMI", return_value=FakeWMI())
+    @patch("ui.disk_utils.psutil.disk_usage")
+    @patch("ui.disk_utils.psutil.disk_partitions")
+    def test_get_physical_disks_maps_data(
+        self, mock_disk_partitions, mock_disk_usage, _mock_wmi
+    ):
+        mock_disk_partitions.return_value = [type("P", (), {"mountpoint": "C:\\"})()]
+        mock_disk_usage.return_value = type(
+            "Usage",
+            (),
+            {"total": 20 * 1024**3, "used": 10 * 1024**3, "free": 10 * 1024**3, "percent": 50},
+        )()
+
+        manager = DiskManager()
+        disks = manager.get_physical_disks()
+
+        self.assertEqual(len(disks), 1)
+        disk = disks[0]
+        self.assertEqual(disk.name, "FakeDisk")
+        self.assertGreaterEqual(len(disk.partitions), 1)
+        self.assertEqual(disk.partitions[0]["device"], "C:")
+
 
 if __name__ == "__main__":
-    run_disk_test()
+    unittest.main()

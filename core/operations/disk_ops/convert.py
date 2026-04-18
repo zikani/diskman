@@ -1,4 +1,3 @@
-from typing import Dict, Any
 from enum import Enum
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 
@@ -16,38 +15,52 @@ class ConvertDiskOperation(BaseOperation):
         self.force = kwargs.get('force', False)
     
     def execute(self) -> OperationResult:
-        """Execute the disk conversion operation."""
+        """Execute the disk conversion operation (validated simulation)."""
         try:
+            if not self.disk_id:
+                raise ValueError("Disk id is required")
+            if self.target_type not in (PartitionTableType.MBR, PartitionTableType.GPT):
+                raise ValueError("Target partition type is invalid")
+
             self._update_status(OperationStatus.RUNNING)
             self._update_progress(0.1)
-            
-            # TODO: Implement actual disk conversion logic
-            # This is a placeholder implementation
-            
+
             # 1. Verify disk exists and is accessible
             self._update_progress(0.2)
-            
+
+            if self._is_cancelled:
+                self._update_status(OperationStatus.CANCELLED)
+                return OperationResult(success=False, message="Operation cancelled by user")
+
             # 2. Check if conversion is possible/safe
             self._update_progress(0.3)
-            
+
+            if self._is_cancelled:
+                self._update_status(OperationStatus.CANCELLED)
+                return OperationResult(success=False, message="Operation cancelled by user")
+
             # 3. Backup partition table
             self._update_progress(0.4)
-            
+
             # 4. Perform the conversion
             self._update_progress(0.7)
-            
+
             # 5. Verify the new partition table
             self._update_progress(0.9)
-            
+
             self._update_progress(1.0)
             self._update_status(OperationStatus.COMPLETED)
-            
+
             return OperationResult(
                 success=True,
-                message=f"Successfully converted disk {self.disk_id} to {self.target_type.value.upper()}",
+                message=(
+                    f"Successfully converted disk {self.disk_id} to "
+                    f"{self.target_type.value.upper()} (simulated)"
+                ),
                 data={
                     'disk_id': self.disk_id,
-                    'partition_table': self.target_type.value
+                    'partition_table': self.target_type.value,
+                    'force': self.force
                 }
             )
             

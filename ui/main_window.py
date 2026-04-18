@@ -1,15 +1,18 @@
 import sys
 import math
+import os
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                             QPushButton, QLabel, QFrame, QComboBox, QSizePolicy, QScrollArea,
                             QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, 
-                            QStatusBar, QProgressBar, QStyle, QDialog, QMessageBox)
+                            QStatusBar, QProgressBar, QStyle, QDialog, QMessageBox, QInputDialog,
+                            QLineEdit, QSpinBox, QDialogButtonBox, QCheckBox, QRadioButton, QButtonGroup)
 from PyQt5.QtCore import Qt, QSize, QRect, QTimer, pyqtSignal, QCoreApplication, Qt
 from PyQt5.QtGui import (QPainter, QPainterPath, QPen, QBrush, QColor, QLinearGradient, 
-                        QFont, QFontMetrics, QIcon)
+                        QFont, QFontMetrics, QIcon, QPixmap)
 
 # Import disk utilities
 from .disk_utils import DiskManager, DiskInfo
+from core.operation_service import OperationService
 
 
 class CustomMessageBox(QDialog):
@@ -68,6 +71,105 @@ class CustomMessageBox(QDialog):
                 border-radius: 8px;
             }
         """)
+
+
+class ResizeDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Resize / Move Partition")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("New size (GB):"))
+        self.size_input = QSpinBox()
+        self.size_input.setRange(1, 10240)
+        self.size_input.setValue(10)
+        layout.addWidget(self.size_input)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"new_size": self.size_input.value() * (1024 ** 3)}
+        return None
+
+
+class FormatDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Format Partition")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Filesystem:"))
+        self.fs_combo = QComboBox()
+        self.fs_combo.addItems(["NTFS", "FAT32", "EXFAT", "EXT4"])
+        layout.addWidget(self.fs_combo)
+        layout.addWidget(QLabel("Volume label (optional):"))
+        self.label_input = QLineEdit()
+        layout.addWidget(self.label_input)
+        self.quick_checkbox = QCheckBox("Quick format")
+        self.quick_checkbox.setChecked(True)
+        layout.addWidget(self.quick_checkbox)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "fs_type": self.fs_combo.currentText(),
+                "label": self.label_input.text().strip(),
+                "quick_format": self.quick_checkbox.isChecked()
+            }
+        return None
+
+
+class CloneDialog(QDialog):
+    def __init__(self, target_disks, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Clone / Migrate")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Target disk:"))
+        self.target_combo = QComboBox()
+        self.target_combo.addItems(target_disks)
+        layout.addWidget(self.target_combo)
+        self.verify_checkbox = QCheckBox("Verify cloned disk")
+        self.verify_checkbox.setChecked(True)
+        layout.addWidget(self.verify_checkbox)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "target_disk_id": self.target_combo.currentText(),
+                "verify": self.verify_checkbox.isChecked()
+            }
+        return None
+
+
+class LabelDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Change Label")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("New volume label:"))
+        self.label_input = QLineEdit()
+        layout.addWidget(self.label_input)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            label = self.label_input.text().strip()
+            if not label:
+                return None
+            return {"label": label}
+        return None
 
 
 class SidebarButton(QPushButton):
@@ -211,6 +313,18 @@ class SidebarButton(QPushButton):
                 int(inner_radius * 2), 
                 int(inner_radius * 2)
             ) # Center hole
+        elif self.icon_name == "disk_converter":
+            painter.setPen(QPen(QColor(self.icon_color), 1.8))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(icon_x + 2, icon_y + 2, icon_size - 4, icon_size - 4)
+            painter.drawArc(icon_x - 1, icon_y + 1, icon_size - 2, icon_size - 2, 40 * 16, 140 * 16)
+            painter.drawArc(icon_x + 3, icon_y + 3, icon_size - 2, icon_size - 2, 220 * 16, 130 * 16)
+        elif self.icon_name == "toolkit":
+            painter.setPen(QPen(QColor(self.icon_color), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawLine(icon_x + 2, icon_y + 14, icon_x + 14, icon_y + 2)
+            painter.drawLine(icon_x + 4, icon_y + 2, icon_x + 14, icon_y + 12)
+            painter.drawRect(icon_x + 10, icon_y + 10, 5, 5)
         else:
             # Default circle icon if no match
             painter.drawEllipse(icon_x, icon_y, icon_size, icon_size)
@@ -810,9 +924,12 @@ class PartitionManagerPage(QWidget):
     diskSelected = pyqtSignal(str) # Emits disk device when a partition on it is selected
     partitionSelected = pyqtSignal(str, str, str) # Emits disk device, partition label, partition type
     
-    def __init__(self, parent=None):
+    def __init__(self, safe_mode: bool = False, debug_mode: bool = False, parent=None):
         super().__init__(parent)
+        self.safe_mode = safe_mode
+        self.debug_mode = debug_mode
         self.disk_manager = DiskManager()
+        self.operation_service = OperationService(safe_mode=self.safe_mode)
         self.selected_disk_device = None
         self.selected_partition_label = None
         self.selected_partition_type = None
@@ -918,7 +1035,8 @@ class PartitionManagerPage(QWidget):
         """)
         layout.addWidget(self.status_bar)
         
-        self.update_status("Ready")
+        mode_suffix = " (SAFE MODE)" if self.safe_mode else ""
+        self.update_status(f"Ready{mode_suffix}")
 
     def load_disks(self):
         """Load and display all physical disks"""
@@ -1005,13 +1123,49 @@ class PartitionManagerPage(QWidget):
     def add_pending_operation(self, operation_name: str):
         """Add a pending operation to the list."""
         if self.selected_disk_device and self.selected_partition_label:
-            op_text = f"{operation_name} {self.selected_partition_label} on {self.selected_disk_device}"
-            if op_text not in self.pending_operations: # Avoid duplicate entries for same operation
-                self.pending_operations.append(op_text)
+            params = self._collect_operation_params(operation_name)
+            if params is None:
+                self.update_status(f"Operation '{operation_name}' cancelled by user.")
+                return
+
+            queued_op = self.operation_service.create_queued_operation(
+                action=operation_name,
+                disk_id=self.selected_disk_device,
+                partition_id=self.selected_partition_label,
+                partition_type=self.selected_partition_type or "Unknown",
+                params=params
+            )
+            op_text = queued_op.summary()
+            if not any(existing.summary() == op_text for existing in self.pending_operations):
+                self.pending_operations.append(queued_op)
                 self.update_status(f"Operation '{operation_name}' added to queue.")
                 self.update_apply_button_state()
         else:
             CustomMessageBox("No Selection", "Please select a disk partition first.").exec_()
+
+    def _collect_operation_params(self, operation_name: str):
+        """Collect operation-specific parameters from the user."""
+        if operation_name == "Resize/Move":
+            return ResizeDialog(self).get_values()
+
+        if operation_name == "Format":
+            return FormatDialog(self).get_values()
+
+        if operation_name == "Clone/Migrate":
+            devices = [disk.device for disk in self.disk_manager.get_physical_disks()]
+            targets = [dev for dev in devices if dev != self.selected_disk_device]
+            if not targets:
+                CustomMessageBox("No Target Disk", "No alternate target disk available for cloning.").exec_()
+                return None
+            return CloneDialog(targets, self).get_values()
+
+        if operation_name == "Change Label":
+            values = LabelDialog(self).get_values()
+            if values is None:
+                CustomMessageBox("Invalid Label", "Label cannot be empty.").exec_()
+            return values
+
+        return {}
 
 
     def update_apply_button_state(self):
@@ -1026,7 +1180,9 @@ class PartitionManagerPage(QWidget):
             return
 
         # Prepare summary message
-        summary = "The following operations will be performed:\n\n" + "\n".join(self.pending_operations)
+        summary = "The following operations will be performed:\n\n" + "\n".join(
+            op.summary() for op in self.pending_operations
+        )
         summary += "\n\nDo you want to continue?"
 
         confirm_dialog = QMessageBox()
@@ -1069,19 +1225,32 @@ class PartitionManagerPage(QWidget):
             self.update_status("Operations cancelled by user.")
 
     def apply_operations(self):
-        """Simulate applying operations and clearing the queue."""
+        """Execute queued operations through the operation service."""
         self.update_status("Applying operations...", error=False)
-        # Simulate work
-        QCoreApplication.processEvents() # Allow UI to update
-        QTimer.singleShot(2000, self._finish_apply_operations) # Simulate 2 second delay
+        QCoreApplication.processEvents()
+        queued_count = len(self.pending_operations)
+        results = self.operation_service.execute_queue(
+            self.pending_operations,
+            status_callback=self.update_status,
+            progress_callback=self._on_operation_progress
+        )
 
-    def _finish_apply_operations(self):
-        """Callback after simulated operation application."""
-        self.update_status(f"Successfully applied {len(self.pending_operations)} operations!")
-        self.pending_operations = [] # Clear the queue
+        failures = [result for result in results if not result["success"]]
+        if failures:
+            self.update_status(
+                f"Applied {queued_count - len(failures)}/{queued_count} operations. "
+                f"{len(failures)} failed.",
+                error=True
+            )
+        else:
+            self.update_status(f"Successfully applied {queued_count} operations!")
+
+        self.pending_operations = []
         self.update_apply_button_state()
-        self.load_disks() # Reload disks to reflect changes (mock)
-        # In a real app, this would involve calling DiskManager methods for each operation
+        self.load_disks()
+
+    def _on_operation_progress(self, operation_summary: str, progress: float):
+        self.update_status(f"{operation_summary}: {int(progress * 100)}%")
 
 
     def update_status(self, message: str, error: bool = False):
@@ -1576,10 +1745,163 @@ class SettingsPage(DashboardPage):
         return widget
 
 
+class DiskConverterPage(DashboardPage):
+    """Disk converter dashboard page."""
+    def __init__(self, parent=None):
+        super().__init__("Disk Converter", parent)
+        self.update_ui()
+
+    def update_ui(self):
+        layout = self.layout()
+        main_frame = layout.itemAt(0).widget()
+        frame_layout = main_frame.layout()
+        while frame_layout.count():
+            item = frame_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        main_frame.setStyleSheet("""
+            QFrame {
+                background-color: #ffffff;
+                border: none;
+            }
+        """)
+
+        header = QLabel("Disk Converter")
+        header.setFont(QFont("Arial", 24, QFont.Bold))
+        header.setAlignment(Qt.AlignLeft)
+        header.setStyleSheet("color: #111111; margin-bottom: 4px;")
+        frame_layout.addWidget(header)
+
+        helper = QLabel("Choose your disk conversion operation")
+        helper.setWordWrap(True)
+        helper.setStyleSheet("font-size: 13px; color: #2d7fea; margin-bottom: 10px;")
+        frame_layout.addWidget(helper)
+
+        self.conversion_group = QButtonGroup(self)
+        conversion_options = [
+            (
+                "Convert MBR to GPT",
+                "GPT allows an almost unlimited number of partitions. Windows 11 explicitly requires a GPT partition style."
+            ),
+            (
+                "Convert GPT to MBR",
+                "MBR is a traditional partition style. It is applicable for old computer environments."
+            ),
+            (
+                "Convert Dynamic to Basic",
+                "Basic disk is a traditional hard disk data storage configuration. It supports all common Windows-based workflows."
+            ),
+            (
+                "Convert Basic to Dynamic",
+                "Dynamic disk enables more flexible volume management and advanced volume layouts."
+            ),
+        ]
+
+        for idx, (title, description) in enumerate(conversion_options):
+            card = self._create_conversion_option_card(title, description, idx)
+            frame_layout.addWidget(card)
+
+        convert_btn = QPushButton("Queue Selected Conversion")
+        convert_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2d7fea;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                padding: 10px 18px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #1a6fd9;
+            }
+        """)
+        frame_layout.addWidget(convert_btn, 0, Qt.AlignLeft)
+        frame_layout.addStretch()
+
+    def _create_conversion_option_card(self, title: str, description: str, idx: int) -> QFrame:
+        card = QFrame()
+        card.setFrameShape(QFrame.StyledPanel)
+        card.setStyleSheet("""
+            QFrame {
+                border: 1px solid #e5e7eb;
+                border-radius: 6px;
+                background-color: #ffffff;
+            }
+        """)
+
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(12)
+
+        radio = QRadioButton()
+        radio.setStyleSheet("QRadioButton { spacing: 8px; }")
+        if idx == 0:
+            radio.setChecked(True)
+        self.conversion_group.addButton(radio, idx)
+        layout.addWidget(radio, 0, Qt.AlignVCenter)
+
+        icon_label = QLabel()
+        icon_label.setFixedSize(42, 42)
+        icon_path = os.path.join(os.path.dirname(__file__), "icons", "disk_converter.svg")
+        pixmap = QPixmap(icon_path)
+        if not pixmap.isNull():
+            icon_label.setPixmap(pixmap.scaled(42, 42, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+
+        text_layout = QVBoxLayout()
+        text_layout.setSpacing(4)
+        title_label = QLabel(title)
+        title_label.setStyleSheet("font-size: 20px; font-weight: bold; color: #111111;")
+        desc_label = QLabel(description)
+        desc_label.setWordWrap(True)
+        desc_label.setStyleSheet("font-size: 13px; color: #6b7280;")
+        text_layout.addWidget(title_label)
+        text_layout.addWidget(desc_label)
+        layout.addLayout(text_layout, 1)
+        return card
+
+
+class ToolkitPage(DashboardPage):
+    """Toolkit dashboard page."""
+    def __init__(self, parent=None):
+        super().__init__("Toolkit", parent)
+        self.update_ui()
+
+    def update_ui(self):
+        layout = self.layout()
+        main_frame = layout.itemAt(0).widget()
+        frame_layout = main_frame.layout()
+        while frame_layout.count():
+            item = frame_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        header = QLabel("Disk Toolkit")
+        header.setFont(QFont("Arial", 18, QFont.Bold))
+        header.setAlignment(Qt.AlignCenter)
+        header.setStyleSheet("color: #2d7fea; margin-bottom: 20px;")
+        frame_layout.addWidget(header)
+
+        tools = [
+            "Surface Test",
+            "SMART Health Check",
+            "Secure Erase (safe mode protected)",
+            "Filesystem Integrity Scan"
+        ]
+        for tool in tools:
+            btn = QPushButton(tool)
+            btn.setMinimumHeight(36)
+            frame_layout.addWidget(btn)
+        frame_layout.addStretch()
+
+
 class MainWindow(QMainWindow):
     """Main application window"""
-    def __init__(self):
+    def __init__(self, safe_mode: bool = False, debug_mode: bool = False):
         super().__init__()
+        self.safe_mode = safe_mode
+        self.debug_mode = debug_mode
         self.setWindowTitle("Advanced Disk Manager")
         self.setMinimumSize(1000, 700)
         self.setup_ui()
@@ -1600,16 +1922,23 @@ class MainWindow(QMainWindow):
         self.stacked_widget = QStackedWidget()
         
         # Create pages
-        self.partition_page = PartitionManagerPage()
+        self.partition_page = PartitionManagerPage(
+            safe_mode=self.safe_mode,
+            debug_mode=self.debug_mode
+        )
         self.performance_page = PerformancePage()
         self.tasks_page = TasksPage()
         self.settings_page = SettingsPage()
+        self.disk_converter_page = DiskConverterPage()
+        self.toolkit_page = ToolkitPage()
         
         # Add pages to stacked widget
         self.stacked_widget.addWidget(self.partition_page)
         self.stacked_widget.addWidget(self.performance_page)
         self.stacked_widget.addWidget(self.tasks_page)
         self.stacked_widget.addWidget(self.settings_page)
+        self.stacked_widget.addWidget(self.disk_converter_page)
+        self.stacked_widget.addWidget(self.toolkit_page)
         
         # Add widgets to main layout
         main_layout.addWidget(sidebar)
@@ -1671,17 +2000,23 @@ class MainWindow(QMainWindow):
         self.partition_btn = SidebarButton("Disk Management", icon_name="disk_management", selected=True)
         self.performance_btn = SidebarButton("Performance", icon_name="performance")
         self.tasks_btn = SidebarButton("Active Tasks", icon_name="tasks")
+        self.converter_btn = SidebarButton("Disk Converter", icon_name="disk_converter")
+        self.toolkit_btn = SidebarButton("Toolkit", icon_name="toolkit")
         self.settings_btn = SidebarButton("Settings", icon_name="settings")
         
         # Connect buttons to change pages
         self.partition_btn.clicked.connect(lambda: self.change_page(0, self.partition_btn))
         self.performance_btn.clicked.connect(lambda: self.change_page(1, self.performance_btn))
         self.tasks_btn.clicked.connect(lambda: self.change_page(2, self.tasks_btn))
+        self.converter_btn.clicked.connect(lambda: self.change_page(4, self.converter_btn))
+        self.toolkit_btn.clicked.connect(lambda: self.change_page(5, self.toolkit_btn))
         self.settings_btn.clicked.connect(lambda: self.change_page(3, self.settings_btn))
         
         sidebar_layout.addWidget(self.partition_btn)
         sidebar_layout.addWidget(self.performance_btn)
         sidebar_layout.addWidget(self.tasks_btn)
+        sidebar_layout.addWidget(self.converter_btn)
+        sidebar_layout.addWidget(self.toolkit_btn)
         sidebar_layout.addWidget(self.settings_btn)
         
         # Add user info at bottom of sidebar
@@ -1733,7 +2068,14 @@ class MainWindow(QMainWindow):
         self.stacked_widget.setCurrentIndex(index)
         
         # Update all button styles
-        for btn in [self.partition_btn, self.performance_btn, self.tasks_btn, self.settings_btn]:
+        for btn in [
+            self.partition_btn,
+            self.performance_btn,
+            self.tasks_btn,
+            self.settings_btn,
+            self.converter_btn,
+            self.toolkit_btn
+        ]:
             btn.setChecked(btn == button)
             btn.update_style()
 

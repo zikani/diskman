@@ -68,6 +68,11 @@ python main.py
 - `--debug` : Enable debug logging
 - `--safe`  : Run in safe mode (no write operations)
 
+Example:
+```sh
+python main.py --debug --safe
+```
+
 ---
 
 ## 🛠️ Project Structure
@@ -97,6 +102,17 @@ diskman/
 - **Localization:**  
   Add translation files and use Qt's translation features.
 
+## Core Operation Features
+
+- `CreatePartitionOperation`: validates disk/size/filesystem inputs and simulates create + format pipeline.
+- `ResizePartitionOperation`: validates target changes (`new_size`/`new_start`) and simulates resize/move checks.
+- `DeletePartitionOperation`: validates partition identity and simulates safe delete stages.
+- `FormatPartitionOperation`: validates filesystem target and simulates format flow with cancellation support.
+- `CloneDiskOperation`: validates source/target disks and simulates chunked cloning with progress updates.
+- `ConvertDiskOperation`: validates MBR/GPT target and simulates conversion checkpoints.
+- `WipeDiskOperation`: validates wipe mode/passes and simulates quick/full wipe progress.
+- `OperationService`: maps UI intents to operation objects, executes queue, and enforces safe-mode blocks.
+
 ---
 
 ## 🧪 Testing
@@ -106,6 +122,19 @@ Run all tests with:
 ```sh
 python -m unittest discover tests
 ```
+
+## 🔄 Debug + Feature Workflow
+
+1. Start in safe mode while iterating on UI/backend operation wiring:
+   ```sh
+   python main.py --debug --safe
+   ```
+2. Queue operations from the Disk Management page and use **Apply Operations** to execute through the backend operation service.
+3. Confirm progress/status messages in the status bar and verify safe mode blocks destructive operations (Format/Delete).
+4. Run tests before switching off safe mode:
+   ```sh
+   python -m unittest discover tests
+   ```
 
 ---
 

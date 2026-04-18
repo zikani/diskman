@@ -1,4 +1,3 @@
-from typing import Dict, Any
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 
 class CloneDiskOperation(BaseOperation):
@@ -12,25 +11,31 @@ class CloneDiskOperation(BaseOperation):
         self.verify = kwargs.get('verify', True)
     
     def execute(self) -> OperationResult:
-        """Execute the disk clone operation."""
+        """Execute the disk clone operation (validated simulation)."""
         try:
+            if not self.source_disk_id or not self.target_disk_id:
+                raise ValueError("Source and target disk ids are required")
+            if self.source_disk_id == self.target_disk_id:
+                raise ValueError("Source and target disk must be different")
+
             self._update_status(OperationStatus.RUNNING)
             self._update_progress(0.05)
-            
-            # TODO: Implement actual disk cloning logic
-            # This is a placeholder implementation
-            
+
             # 1. Verify source and target disks
             self._update_progress(0.1)
-            
+
+            if self._is_cancelled:
+                self._update_status(OperationStatus.CANCELLED)
+                return OperationResult(success=False, message="Operation cancelled by user")
+
             # 2. Check if target disk is large enough
             self._update_progress(0.2)
-            
+
             # 3. Perform the clone operation
-            # This would typically be done in chunks with progress updates
             chunk_count = 10  # Example: 10 chunks
             for i in range(chunk_count):
                 if self._is_cancelled:
+                    self._update_status(OperationStatus.CANCELLED)
                     return OperationResult(
                         success=False,
                         message="Operation cancelled by user"
@@ -44,13 +49,18 @@ class CloneDiskOperation(BaseOperation):
             
             self._update_progress(1.0)
             self._update_status(OperationStatus.COMPLETED)
-            
+
             return OperationResult(
                 success=True,
-                message=f"Successfully cloned disk {self.source_disk_id} to {self.target_disk_id}",
+                message=(
+                    f"Successfully cloned disk {self.source_disk_id} "
+                    f"to {self.target_disk_id} (simulated)"
+                ),
                 data={
                     'source_disk': self.source_disk_id,
-                    'target_disk': self.target_disk_id
+                    'target_disk': self.target_disk_id,
+                    'sector_by_sector': self.sector_by_sector,
+                    'verify': self.verify
                 }
             )
             
