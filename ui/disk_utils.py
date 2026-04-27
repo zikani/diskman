@@ -240,16 +240,119 @@ class DiskManager:
         """Refresh and return the list of disks"""
         return self.get_physical_disks()
 
-    def get_disk_usage(self, mount_point: str) -> dict:
-        """Get disk usage for a specific mount point"""
+    def get_disk_performance(self, device_id: str) -> dict:
+        """Get real-time performance metrics for a physical disk using WMI performance counters."""
         try:
-            usage = psutil.disk_usage(mount_point)
-            return {
-                'total': usage.total,
-                'used': usage.used,
-                'free': usage.free,
-                'percent': usage.percent
-            }
+            # device_id is e.g. "\\\\.\\PHYSICALDRIVE0"
+            # WMI Win32_PerfFormattedData_PerfDisk_PhysicalDisk uses "0 C: D:" format or just "0"
+            drive_num = device_id.split('PHYSICALDRIVE')[-1]
+            
+            # Find the counter for this physical drive
+            # The Name property in PhysicalDisk counters usually starts with the drive number
+            perf_data = self.wmi.Win32_PerfFormattedData_PerfDisk_PhysicalDisk(Name=f"{drive_num}")
+            if not perf_data:
+                # Try fallback: sometimes it's "0 C:" etc.
+                perf_data = self.wmi.Win32_PerfFormattedData_PerfDisk_PhysicalDisk()
+                perf_data = [p for p in perf_data if p.Name.startswith(f"{drive_num} ")]
+
+            if perf_data:
+                p = perf_data[0]
+                return {
+                    'read_bytes_sec': int(p.DiskReadBytesPerSec or 0),
+                    'write_bytes_sec': int(p.DiskWriteBytesPerSec or 0),
+                    'reads_sec': int(p.DiskReadsPerSec or 0),
+                    'writes_sec': int(p.DiskWritesPerSec or 0),
+                    'avg_disk_sec_transfer': float(p.AvgDiskSecPerTransfer or 0) * 1000, # ms
+                    'avg_disk_queue_length': float(p.AvgDiskQueueLength or 0),
+                    'percent_disk_time': float(p.PercentDiskTime or 0)
+                }
         except Exception as e:
-            logger.warning("Error getting disk usage for %s: %s", mount_point, e)
-            return {'total': 0, 'used': 0, 'free': 0, 'percent': 0}
+            # Check for specific WMI COM errors
+            error_str = str(e)
+            if "0x80041003" in error_str or "-2147217405" in error_str:
+                # Log once per drive to avoid spamming the logs
+                if not hasattr(self, '_perf_error_logged'):
+                    self._perf_error_logged = {}
+                if device_id not in self._perf_error_logged:
+                    logger.warning(
+                        "Performance data unavailable for %s (WMI access denied)",
+                        device_id
+                    )
+                    self._perf_error_logged[device_id] = True
+            else:
+                logger.debug("Error getting disk performance for %s: %s", device_id, e)
+        
+        return {
+            'read_bytes_sec': 0, 'write_bytes_sec': 0, 
+            'reads_sec': 0, 'writes_sec': 0, 
+            'avg_disk_sec_transfer': 0, 'avg_disk_queue_length': 0,
+            'percent_disk_time': 0
+        }
+
+    def get_smart_data(self, device_id: str) -> List[dict]:
+        """Retrieve S.M.A.R.T. attributes using WMI (MSStorageDriver_ATAPISmartData)."""
+        smart_attributes = []
+        drive_num = device_id.split('PHYSICALDRIVE')[-1]
+        
+        try:
+            # WMI MSStorageDriver_ATAPISmartData is in root\wmi namespace
+            wmi_perf = wmi.WMI(namespace="root\\wmi")
+            
+            smart_data = wmi_perf.MSStorageDriver_ATAPISmartData()
+            # Filter for the correct drive
+            drive_smart = None
+            for d in smart_data:
+                if f"PHYSICALDRIVE{drive_num}" in d.InstanceName.upper():
+                    drive_smart = d
+                    break
+            
+            if drive_smart:
+                vendor_data = drive_smart.VendorSpecific
+                # S.M.A.R.T. data is complex to parse manually from raw bytes,
+                # here we provide a simplified version of common attributes.
+                # Attributes start at offset 2, each attribute is 12 bytes.
+                common_attrs = {
+                    1: "Raw Read Error Rate",
+                    5: "Reallocated Sectors Count",
+                    9: "Power-On Hours",
+                    12: "Power Cycle Count",
+                    194: "Temperature Celsius",
+                    197: "Current Pending Sector",
+                    198: "Offline Uncorrectable",
+                    199: "UDMA CRC Error Count"
+                }
+                
+                for i in range(2, 362, 12):
+                    attr_id = vendor_data[i]
+                    if attr_id == 0: continue
+                    
+                    status_flag = vendor_data[i+1] # simplified
+                    value = vendor_data[i+3]
+                    worst = vendor_data[i+4]
+                    raw_value = int.from_bytes(vendor_data[i+5:i+11], byteorder='little')
+                    
+                    if attr_id in common_attrs:
+                        smart_attributes.append({
+                            'id': attr_id,
+                            'name': common_attrs[attr_id],
+                            'value': str(value),
+                            'raw': str(raw_value),
+                            'status': "OK" if value > 10 else "Warning" # Very simplified threshold
+                        })
+        except Exception as e:
+            # Check for specific WMI COM errors (0x80041003 = WBEM_E_ACCESS_DENIED)
+            error_str = str(e)
+            if "0x80041003" in error_str or "-2147217405" in error_str:
+                # Log once per drive to avoid spamming the logs
+                if not hasattr(self, '_smart_error_logged'):
+                    self._smart_error_logged = {}
+                if device_id not in self._smart_error_logged:
+                    logger.warning(
+                        "SMART data unavailable for %s (WMI access denied - drive may not support SMART or requires admin privileges)",
+                        device_id
+                    )
+                    self._smart_error_logged[device_id] = True
+            else:
+                logger.debug("Error getting SMART data for %s: %s", device_id, e)
+            
+        return smart_attributes

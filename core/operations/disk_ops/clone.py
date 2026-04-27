@@ -13,50 +13,37 @@ class CloneDiskOperation(BaseOperation):
     def execute(self) -> OperationResult:
         """Execute the disk clone operation (validated simulation)."""
         try:
-            if not self.source_disk_id or not self.target_disk_id:
-                raise ValueError("Source and target disk ids are required")
-            if self.source_disk_id == self.target_disk_id:
-                raise ValueError("Source and target disk must be different")
+            self._run_step_with_validation(0.05, bool(self.source_disk_id) and bool(self.target_disk_id), "Source and target disk ids are required")
+            self._run_step_with_validation(0.05, self.source_disk_id != self.target_disk_id, "Source and target disk must be different")
 
             self._update_status(OperationStatus.RUNNING)
-            self._update_progress(0.05)
 
             # 1. Verify source and target disks
-            self._update_progress(0.1)
-
-            if self._is_cancelled:
-                self._update_status(OperationStatus.CANCELLED)
-                return OperationResult(success=False, message="Operation cancelled by user")
+            if cancelled := self._run_step(0.1):
+                return cancelled
 
             # 2. Check if target disk is large enough
-            self._update_progress(0.2)
+            if cancelled := self._run_step(0.2):
+                return cancelled
 
             # 3. Perform the clone operation
             chunk_count = 10  # Example: 10 chunks
             for i in range(chunk_count):
-                if self._is_cancelled:
-                    self._update_status(OperationStatus.CANCELLED)
-                    return OperationResult(
-                        success=False,
-                        message="Operation cancelled by user"
-                    )
+                if cancelled := self._check_cancelled():
+                    return cancelled
                 # Simulate chunk processing
                 self._update_progress(0.2 + (0.7 * (i / chunk_count)))
             
             # 4. Verify the clone if requested
             if self.verify:
+                if cancelled := self._run_step(0.95):
+                    return cancelled
+            else:
                 self._update_progress(0.95)
-            
-            self._update_progress(1.0)
-            self._update_status(OperationStatus.COMPLETED)
 
-            return OperationResult(
-                success=True,
-                message=(
-                    f"Successfully cloned disk {self.source_disk_id} "
-                    f"to {self.target_disk_id} (simulated)"
-                ),
-                data={
+            return self._complete_operation(
+                f"Successfully cloned disk {self.source_disk_id} to {self.target_disk_id} (simulated)",
+                {
                     'source_disk': self.source_disk_id,
                     'target_disk': self.target_disk_id,
                     'sector_by_sector': self.sector_by_sector,
@@ -65,9 +52,4 @@ class CloneDiskOperation(BaseOperation):
             )
             
         except Exception as e:
-            self._update_status(OperationStatus.FAILED)
-            return OperationResult(
-                success=False,
-                message=f"Failed to clone disk: {str(e)}",
-                error=e
-            )
+            return self._fail_operation(e, "Failed to clone disk")

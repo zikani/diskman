@@ -1,16 +1,36 @@
 """
 Service layer for building and executing queued disk operations.
 """
-from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from dataclasses import dataclass, field
+import time
+import uuid
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .models import FileSystem
-from .operations import (
+from .operations.disk_ops import (
     CloneDiskOperation,
+    ConvertDiskOperation,
+    RebuildMBROperation,
+    SurfaceTestOperation,
+    WipeDiskOperation,
+)
+from .operations.disk_ops.convert import PartitionTableType
+from .operations.disk_ops.wipe import WipeMethod
+from .operations.partition_ops import (
+    ChangeDriveLetterOperation,
+    ChangeLabelOperation,
     CreatePartitionOperation,
     DeletePartitionOperation,
+    ResizePartitionOperation,
     FormatPartitionOperation,
-    ResizePartitionOperation
+    ClonePartitionOperation,
+    CheckFilesystemOperation,
+    DefragmentOperation,
+    SetActiveOperation,
+    HidePartitionOperation,
+    SetReadOnlyOperation,
+    WipePartitionOperation,
+    RecoverPartitionOperation,
 )
 
 
@@ -20,16 +40,18 @@ class QueuedOperation:
     disk_id: str
     partition_id: str
     partition_type: str
+    operation_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    status: str = "pending"
     params: Optional[Dict[str, object]] = None
 
     def summary(self) -> str:
         details = []
         params = self.params or {}
-        if self.action == "Resize/Move" and params.get("new_size"):
+        if self.action == "Resize / Move" and params.get("new_size"):
             details.append(f"new_size={params['new_size']}")
-        if self.action == "Format" and params.get("fs_type"):
+        if self.action == "Format Partition" and params.get("fs_type"):
             details.append(f"fs={params['fs_type']}")
-        if self.action == "Clone/Migrate" and params.get("target_disk_id"):
+        if self.action == "Clone Partition" and params.get("target_disk_id"):
             details.append(f"target={params['target_disk_id']}")
         if self.action == "Change Label" and params.get("label"):
             details.append(f"label={params['label']}")
@@ -40,10 +62,11 @@ class QueuedOperation:
 class OperationService:
     """Translate UI intents to core operation objects and execute them."""
 
-    destructive_actions = {"Delete", "Format"}
+    destructive_actions = {"Delete Partition", "Format Partition", "Format", "Wipe Partition", "Wipe Disk"}
 
     def __init__(self, safe_mode: bool = False):
         self.safe_mode = safe_mode
+        self._active_operation = None
 
     def create_queued_operation(
         self,
@@ -69,6 +92,8 @@ class OperationService:
     ) -> List[dict]:
         results = []
         for index, queued in enumerate(queued_ops, start=1):
+            started_at = time.time()
+            queued.status = "running"
             if status_callback:
                 status_callback(
                     f"Executing {index}/{len(queued_ops)}: {queued.summary()}",
@@ -77,62 +102,113 @@ class OperationService:
 
             if self.safe_mode and queued.action in self.destructive_actions:
                 result = {
+                    "operation_id": queued.operation_id,
                     "success": False,
                     "message": f"Blocked in safe mode: {queued.summary()}",
-                    "action": queued.action
+                    "action": queued.action,
+                    "status": "failed",
+                    "started_at": started_at,
+                    "ended_at": time.time(),
                 }
                 results.append(result)
+                queued.status = "failed"
                 if status_callback:
                     status_callback(result["message"], True)
                 continue
 
-            if queued.action == "Format" and queued.partition_type == "Unallocated":
+            if queued.action == "Format Partition" and queued.partition_type == "Unallocated":
                 result = {
+                    "operation_id": queued.operation_id,
                     "success": False,
                     "message": f"Cannot format unallocated space: {queued.summary()}",
-                    "action": queued.action
+                    "action": queued.action,
+                    "status": "failed",
+                    "started_at": started_at,
+                    "ended_at": time.time(),
                 }
                 results.append(result)
+                queued.status = "failed"
                 if status_callback:
                     status_callback(result["message"], True)
                 continue
 
             operation = self._build_operation(queued)
+            if operation is None:
+                result = {
+                    "operation_id": queued.operation_id,
+                    "success": False,
+                    "message": f"Unsupported operation: {queued.action}",
+                    "action": queued.action,
+                    "status": "failed",
+                    "started_at": started_at,
+                    "ended_at": time.time(),
+                }
+                results.append(result)
+                queued.status = "failed"
+                if status_callback:
+                    status_callback(result["message"], True)
+                continue
             operation.on_progress(
                 lambda progress, summary=queued.summary(): (
                     progress_callback(summary, progress)
                     if progress_callback else None
                 )
             )
+            self._active_operation = operation
             operation_result = operation.execute()
+            self._active_operation = None
+            ended_at = time.time()
             result = {
+                "operation_id": queued.operation_id,
                 "success": operation_result.success,
                 "message": operation_result.message,
-                "action": queued.action
+                "action": queued.action,
+                "status": "success" if operation_result.success else "failed",
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "duration_ms": int((ended_at - started_at) * 1000),
             }
+            queued.status = result["status"]
             results.append(result)
         return results
 
+    def cancel_active_operation(self) -> bool:
+        """Cancel currently running operation if present."""
+        if self._active_operation is None:
+            return False
+        self._active_operation.cancel()
+        return True
+
     def _build_operation(self, queued: QueuedOperation):
-        if queued.action == "Clone/Migrate":
-            params = queued.params or {}
+        params = self._normalize_params(queued.action, queued.params or {})
+
+        if queued.action in {"Clone Disk", "Clone/Migrate"}:
             return CloneDiskOperation(
-                source_disk_id=queued.disk_id,
-                target_disk_id=params.get("target_disk_id", queued.disk_id),
+                source_disk_id=str(params.get("source_disk_id") or queued.disk_id),
+                target_disk_id=str(params.get("target_disk_id") or queued.disk_id),
                 verify=bool(params.get("verify", True)),
                 sector_by_sector=bool(params.get("sector_by_sector", False))
             )
-        if queued.action == "Resize/Move":
-            params = queued.params or {}
+        if queued.action == "Clone Partition":
+            return ClonePartitionOperation(
+                source_partition_id=queued.partition_id,
+                target_partition_id=str(params.get("target_partition_id") or queued.partition_id),
+                verify_data=bool(params.get("verify_data", params.get("verify", True))),
+                resize_target=bool(params.get("resize_target", False)),
+            )
+        if queued.action == "Resize / Move":
             return ResizePartitionOperation(
                 partition_id=queued.partition_id,
                 new_size=params.get("new_size"),
                 new_start=params.get("new_start")
             )
-        if queued.action == "Delete":
-            return DeletePartitionOperation(partition_id=queued.partition_id)
-        if queued.action == "Format":
-            params = queued.params or {}
+        if queued.action == "Delete Partition":
+            return DeletePartitionOperation(
+                partition_id=queued.partition_id,
+                wipe_data=bool(params.get("wipe_data", False)),
+                force_delete=bool(params.get("force_delete", False)),
+            )
+        if queued.action in {"Format Partition", "Format"}:
             fs_value = str(params.get("fs_type", "ntfs")).upper()
             try:
                 fs_type = FileSystem[fs_value]
@@ -145,13 +221,143 @@ class OperationService:
                 label=str(params.get("label", "")).strip()
             )
         if queued.action == "Change Label":
-            params = queued.params or {}
-            return FormatPartitionOperation(
+            return ChangeLabelOperation(
                 partition_id=queued.partition_id,
-                fs_type=FileSystem.NTFS,
-                quick_format=True,
-                label=str(params.get("label", "")).strip()
+                new_label=str(params.get("label", "")).strip(),
             )
-        if queued.action in {"Check", "Defragment"}:
-            return ResizePartitionOperation(partition_id=queued.partition_id, new_start=0)
-        return ResizePartitionOperation(partition_id=queued.partition_id, new_start=0)
+        if queued.action == "Change Drive Letter":
+            return ChangeDriveLetterOperation(
+                partition_id=queued.partition_id,
+                new_letter=str(params.get("drive_letter", "")).strip(),
+            )
+        if queued.action in {"Initialize Disk", "Convert Disk"}:
+            target = str(params.get("target_partition_type", "gpt")).lower()
+            target_type = PartitionTableType.GPT if target == "gpt" else PartitionTableType.MBR
+            return ConvertDiskOperation(
+                disk_id=queued.disk_id,
+                target_type=target_type,
+                force=bool(params.get("force", False)),
+            )
+        if queued.action == "Rebuild MBR":
+            return RebuildMBROperation(disk_id=queued.disk_id)
+        if queued.action == "Surface Test":
+            return SurfaceTestOperation(
+                disk_id=queued.disk_id,
+                scan_type=str(params.get("scan_type", "quick")),
+            )
+
+        if queued.action == "Check File System":
+            return CheckFilesystemOperation(
+                partition_id=queued.partition_id,
+                fix_errors=bool(params.get("fix_errors", True)),
+                force_dismount=bool(params.get("force_dismount", False)),
+            )
+
+        if queued.action == "Defragment":
+            return DefragmentOperation(
+                partition_id=queued.partition_id,
+                optimize=bool(params.get("optimize", False)),
+                force_defrag=bool(params.get("force_defrag", False)),
+            )
+
+        if queued.action == "Set Active":
+            return SetActiveOperation(partition_id=queued.partition_id)
+
+        if queued.action == "Hide Partition":
+            return HidePartitionOperation(
+                partition_id=queued.partition_id,
+                hide=bool(params.get("hide", True)),
+            )
+
+        if queued.action == "Set Read-Only":
+            return SetReadOnlyOperation(
+                partition_id=queued.partition_id,
+                readonly=bool(params.get("readonly", True)),
+            )
+
+        if queued.action == "Wipe Partition":
+            return WipePartitionOperation(
+                partition_id=queued.partition_id,
+                passes=int(params.get("passes", 1) or 1),
+                method=str(params.get("method", "zeros")),
+            )
+
+        if queued.action == "Recover Partition":
+            return RecoverPartitionOperation(
+                disk_id=queued.disk_id,
+                scan_type=str(params.get("scan_type", "quick")),
+            )
+
+        if queued.action == "Wipe Disk":
+            method_value = str(params.get("method", "quick")).lower()
+            if method_value in {"zero", "zeros"}:
+                wipe_method = WipeMethod.ZERO
+            elif method_value in {"random", "rnd"}:
+                wipe_method = WipeMethod.RANDOM
+            else:
+                wipe_method = WipeMethod.QUICK
+
+            return WipeDiskOperation(
+                disk_id=queued.disk_id,
+                method=wipe_method,
+                passes=int(params.get("passes", 1) or 1),
+                verify=bool(params.get("verify", True)),
+            )
+
+        return None
+
+    def _normalize_params(self, action: str, params: Dict[str, object]) -> Dict[str, object]:
+        normalized = dict(params)
+
+        if action == "Check File System":
+            if "fix_errors" not in normalized:
+                normalized["fix_errors"] = bool(normalized.get("auto_fix", True))
+            if "force_dismount" not in normalized:
+                normalized["force_dismount"] = bool(normalized.get("recover_bad_sectors", False))
+
+        if action == "Defragment":
+            method = str(normalized.get("method", "")).strip().lower()
+            if "optimize" not in normalized:
+                normalized["optimize"] = method in {"full", "consolidate free space"}
+            if "force_defrag" not in normalized:
+                normalized["force_defrag"] = method == "full"
+
+        if action in {"Wipe Partition", "Wipe Disk"}:
+            wipe_method, passes = self._normalize_wipe_method(normalized.get("method"))
+            normalized.setdefault("method", wipe_method)
+            normalized.setdefault("passes", passes)
+
+        if action in {"Recover Partition", "Surface Test"}:
+            mode = str(normalized.get("mode") or normalized.get("scan_type", "quick")).lower()
+            if "deep" in mode or "full" in mode:
+                normalized["scan_type"] = "full"
+            else:
+                normalized["scan_type"] = "quick"
+
+        if action in {"Initialize Disk", "Convert Disk"}:
+            style = str(normalized.get("partition_style") or normalized.get("target_partition_type", "GPT")).lower()
+            normalized["target_partition_type"] = "mbr" if "mbr" in style else "gpt"
+
+        if action in {"Clone Disk", "Clone/Migrate"}:
+            normalized.setdefault("target_disk_id", normalized.get("target_disk"))
+            normalized.setdefault("source_disk_id", normalized.get("source_disk"))
+
+        if action == "Clone Partition":
+            normalized.setdefault("target_partition_id", normalized.get("target_disk_id"))
+
+        return normalized
+
+    @staticmethod
+    def _normalize_wipe_method(method_value: object) -> Tuple[str, int]:
+        method_text = str(method_value or "").strip().lower()
+        if "gutmann" in method_text:
+            return "random", 7
+        if "dod" in method_text:
+            return "zeros", 3
+        if "random" in method_text:
+            return "random", 1
+        if "zero" in method_text:
+            return "zeros", 1
+        if method_text in {"random", "zeros", "zero", "quick"}:
+            return ("zeros" if method_text in {"zero", "zeros"} else method_text), 1
+        return "quick", 1

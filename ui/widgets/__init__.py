@@ -5,4 +5,46 @@ This package contains reusable UI components and custom widgets used throughout
 the application.
 """
 
-__all__ = ['disk_view', 'partition_widget']
+from .dialogs import (
+    CustomMessageBox,
+    ResizeDialog,
+    FormatDialog,
+    CloneDialog,
+    LabelDialog,
+    CheckFileSystemDialog,
+    DefragmentDialog,
+    SetActiveDialog,
+    HidePartitionDialog,
+    SetReadOnlyDialog,
+    WipePartitionDialog,
+    RecoverPartitionDialog,
+    CloneDiskDialog,
+    InitializeDiskDialog,
+    RebuildMBRDialog,
+    SurfaceTestDialog,
+    WipeDiskDialog,
+    ChangeDriveLetterDialog,
+    DeletePartitionDialog,
+)
+
+__all__ = [
+    'CustomMessageBox',
+    'ResizeDialog',
+    'FormatDialog',
+    'CloneDialog',
+    'LabelDialog',
+    'CheckFileSystemDialog',
+    'DefragmentDialog',
+    'SetActiveDialog',
+    'HidePartitionDialog',
+    'SetReadOnlyDialog',
+    'WipePartitionDialog',
+    'RecoverPartitionDialog',
+    'CloneDiskDialog',
+    'InitializeDiskDialog',
+    'RebuildMBRDialog',
+    'SurfaceTestDialog',
+    'WipeDiskDialog',
+    'ChangeDriveLetterDialog',
+    'DeletePartitionDialog',
+]

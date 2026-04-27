@@ -17,47 +17,34 @@ class ConvertDiskOperation(BaseOperation):
     def execute(self) -> OperationResult:
         """Execute the disk conversion operation (validated simulation)."""
         try:
-            if not self.disk_id:
-                raise ValueError("Disk id is required")
-            if self.target_type not in (PartitionTableType.MBR, PartitionTableType.GPT):
-                raise ValueError("Target partition type is invalid")
+            self._run_step_with_validation(0.05, bool(self.disk_id), "Disk id is required")
+            self._run_step_with_validation(0.05, self.target_type in (PartitionTableType.MBR, PartitionTableType.GPT), "Target partition type is invalid")
 
             self._update_status(OperationStatus.RUNNING)
-            self._update_progress(0.1)
 
             # 1. Verify disk exists and is accessible
-            self._update_progress(0.2)
-
-            if self._is_cancelled:
-                self._update_status(OperationStatus.CANCELLED)
-                return OperationResult(success=False, message="Operation cancelled by user")
+            if cancelled := self._run_step(0.2):
+                return cancelled
 
             # 2. Check if conversion is possible/safe
-            self._update_progress(0.3)
-
-            if self._is_cancelled:
-                self._update_status(OperationStatus.CANCELLED)
-                return OperationResult(success=False, message="Operation cancelled by user")
+            if cancelled := self._run_step(0.3):
+                return cancelled
 
             # 3. Backup partition table
-            self._update_progress(0.4)
+            if cancelled := self._run_step(0.4):
+                return cancelled
 
             # 4. Perform the conversion
-            self._update_progress(0.7)
+            if cancelled := self._run_step(0.7):
+                return cancelled
 
             # 5. Verify the new partition table
-            self._update_progress(0.9)
+            if cancelled := self._run_step(0.9):
+                return cancelled
 
-            self._update_progress(1.0)
-            self._update_status(OperationStatus.COMPLETED)
-
-            return OperationResult(
-                success=True,
-                message=(
-                    f"Successfully converted disk {self.disk_id} to "
-                    f"{self.target_type.value.upper()} (simulated)"
-                ),
-                data={
+            return self._complete_operation(
+                f"Successfully converted disk {self.disk_id} to {self.target_type.value.upper()} (simulated)",
+                {
                     'disk_id': self.disk_id,
                     'partition_table': self.target_type.value,
                     'force': self.force
@@ -65,9 +52,4 @@ class ConvertDiskOperation(BaseOperation):
             )
             
         except Exception as e:
-            self._update_status(OperationStatus.FAILED)
-            return OperationResult(
-                success=False,
-                message=f"Failed to convert disk: {str(e)}",
-                error=e
-            )
+            return self._fail_operation(e, "Failed to convert disk")

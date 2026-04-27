@@ -20,51 +20,42 @@ class WipeDiskOperation(BaseOperation):
     def execute(self) -> OperationResult:
         """Execute the disk wipe operation (validated simulation)."""
         try:
-            if not self.disk_id:
-                raise ValueError("Disk id is required")
-            if self.passes < 1:
-                raise ValueError("Pass count must be at least 1")
+            self._run_step_with_validation(0.05, bool(self.disk_id), "Disk id is required")
+            self._run_step_with_validation(0.05, self.passes >= 1, "Pass count must be at least 1")
 
             self._update_status(OperationStatus.RUNNING)
-            self._update_progress(0.1)
 
             # 1. Verify disk exists and is not in use
-            self._update_progress(0.2)
+            if cancelled := self._run_step(0.2):
+                return cancelled
 
             # 2. Perform the wipe operation
             if self.method == WipeMethod.QUICK:
                 # Just remove partition table
-                self._update_progress(0.9)
+                if cancelled := self._run_step(0.9):
+                    return cancelled
             else:
                 # Full disk wipe
                 # This would typically be done in chunks with progress updates
                 chunk_count = 10  # Example: 10 chunks per pass
                 for pass_num in range(self.passes):
                     for i in range(chunk_count):
-                        if self._is_cancelled:
-                            self._update_status(OperationStatus.CANCELLED)
-                            return OperationResult(
-                                success=False,
-                                message="Operation cancelled by user"
-                            )
+                        if cancelled := self._check_cancelled():
+                            return cancelled
                         # Simulate chunk processing
                         progress = 0.2 + (0.7 * ((pass_num * chunk_count) + i) / (self.passes * chunk_count))
                         self._update_progress(progress)
             
             # 3. Verify the wipe if requested
             if self.verify:
+                if cancelled := self._run_step(0.95):
+                    return cancelled
+            else:
                 self._update_progress(0.95)
 
-            self._update_progress(1.0)
-            self._update_status(OperationStatus.COMPLETED)
-
-            return OperationResult(
-                success=True,
-                message=(
-                    f"Successfully wiped disk {self.disk_id} using "
-                    f"{self.method.value} method (simulated)"
-                ),
-                data={
+            return self._complete_operation(
+                f"Successfully wiped disk {self.disk_id} using {self.method.value} method (simulated)",
+                {
                     'disk_id': self.disk_id,
                     'method': self.method.value,
                     'passes': self.passes
@@ -72,9 +63,4 @@ class WipeDiskOperation(BaseOperation):
             )
             
         except Exception as e:
-            self._update_status(OperationStatus.FAILED)
-            return OperationResult(
-                success=False,
-                message=f"Failed to wipe disk: {str(e)}",
-                error=e
-            )
+            return self._fail_operation(e, "Failed to wipe disk")

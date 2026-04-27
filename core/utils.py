@@ -157,6 +157,117 @@ def calculate_hash(file_path: Union[str, Path], algorithm: str = 'sha256',
     
     return hash_algo.hexdigest()
 
+def run_as_admin() -> bool:
+    """Relaunch the current process with administrator privileges.
+    
+    Returns:
+        bool: True if relaunch was successful (process will terminate), False otherwise.
+    """
+    try:
+        if is_admin():
+            return True
+
+        if platform.system() == 'Windows':
+            # Use ShellExecuteEx to request elevation
+            script = sys.argv[0]
+            params = ' '.join([f'"{arg}"' for arg in sys.argv[1:]])
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable, f'"{script}" {params}', None, 1
+            )
+            if ret > 32:
+                return True
+        else:
+            # Use sudo on Unix-like systems
+            args = ['sudo', sys.executable] + sys.argv
+            os.execvp('sudo', args)
+            return True
+    except Exception as e:
+        logger.error(f"Failed to relaunch as admin: {e}")
+    return False
+
+def lock_volume(drive_letter: str) -> Optional[int]:
+    """Lock a volume on Windows using FSCTL_LOCK_VOLUME.
+    
+    Args:
+        drive_letter: Drive letter like 'C:' or 'D:'
+        
+    Returns:
+        int: Handle to the volume if successful, None otherwise.
+    """
+    if platform.system() != 'Windows':
+        return None
+        
+    try:
+        # Format as \\.\C:
+        drive_path = f"\\\\.\\{drive_letter.replace('\\', '').strip()}"
+        
+        # GENERIC_READ | GENERIC_WRITE = 0x80000000 | 0x40000000
+        # FILE_SHARE_READ | FILE_SHARE_WRITE = 0x00000001 | 0x00000002
+        # OPEN_EXISTING = 3
+        handle = ctypes.windll.kernel32.CreateFileW(
+            drive_path,
+            0x80000000 | 0x40000000,
+            0x00000001 | 0x00000002,
+            None,
+            3,
+            0,
+            None
+        )
+        
+        if handle == -1:
+            logger.error(f"Failed to open volume {drive_letter} for locking: {ctypes.get_last_error()}")
+            return None
+            
+        # FSCTL_LOCK_VOLUME = 0x00090018
+        bytes_returned = ctypes.c_ulong(0)
+        success = ctypes.windll.kernel32.DeviceIoControl(
+            handle,
+            0x00090018,
+            None, 0,
+            None, 0,
+            ctypes.byref(bytes_returned),
+            None
+        )
+        
+        if not success:
+            logger.error(f"Failed to lock volume {drive_letter}: {ctypes.get_last_error()}")
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return None
+            
+        return handle
+    except Exception as e:
+        logger.error(f"Error locking volume {drive_letter}: {e}")
+        return None
+
+def unlock_volume(handle: int) -> bool:
+    """Unlock a volume and close the handle.
+    
+    Args:
+        handle: Handle returned by lock_volume
+        
+    Returns:
+        bool: True if successful.
+    """
+    if not handle or platform.system() != 'Windows':
+        return False
+        
+    try:
+        # FSCTL_UNLOCK_VOLUME = 0x0009001C
+        bytes_returned = ctypes.c_ulong(0)
+        ctypes.windll.kernel32.DeviceIoControl(
+            handle,
+            0x0009001C,
+            None, 0,
+            None, 0,
+            ctypes.byref(bytes_returned),
+            None
+        )
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    except Exception as e:
+        logger.error(f"Error unlocking volume handle {handle}: {e}")
+        return False
+
 def get_system_info() -> Dict[str, Any]:
     """Get system information."""
     return {

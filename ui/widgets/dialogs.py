@@ -1,0 +1,480 @@
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
+                            QComboBox, QLineEdit, QSpinBox, QDialogButtonBox, QCheckBox, QFrame)
+from PyQt5.QtCore import Qt
+
+
+class EaseusStyledDialog(QDialog):
+    """Shared EaseUS-inspired visual style for all operation dialogs."""
+    def __init__(self, title, subtitle="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.setStyleSheet("""
+            QDialog {
+                background: #f5f8fc;
+            }
+            QFrame#dialogCard {
+                background: #ffffff;
+                border: 1px solid #dce4ef;
+                border-radius: 10px;
+            }
+            QLabel#dialogTitle {
+                font-size: 21px;
+                font-weight: 700;
+                color: #25364d;
+            }
+            QLabel#dialogSubtitle {
+                font-size: 12px;
+                color: #6c7d90;
+            }
+            QLabel#fieldLabel {
+                font-size: 12px;
+                font-weight: 600;
+                color: #37475a;
+                margin-top: 4px;
+            }
+            QLabel#hintLabel {
+                font-size: 12px;
+                color: #7a8a9d;
+            }
+            QLabel#warningLabel {
+                font-size: 12px;
+                color: #cc7a00;
+                font-weight: 600;
+            }
+            QComboBox, QLineEdit, QSpinBox {
+                min-height: 34px;
+                border: 1px solid #ccd6e3;
+                border-radius: 6px;
+                padding: 0 10px;
+                background: #f7faff;
+                color: #1f2d3d;
+                font-size: 13px;
+            }
+            QComboBox:hover, QLineEdit:hover, QSpinBox:hover {
+                border: 1px solid #9fb8da;
+            }
+            QComboBox:focus, QLineEdit:focus, QSpinBox:focus {
+                border: 1px solid #2d7fea;
+                background: #ffffff;
+            }
+            QCheckBox {
+                font-size: 13px;
+                color: #324256;
+                spacing: 8px;
+            }
+            QDialogButtonBox QPushButton {
+                min-width: 108px;
+                min-height: 34px;
+                border-radius: 6px;
+                padding: 0 14px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QDialogButtonBox QPushButton[text="Apply"] {
+                background: #2d7fea;
+                color: white;
+                border: none;
+            }
+            QDialogButtonBox QPushButton[text="Apply"]:hover {
+                background: #216ed2;
+            }
+            QDialogButtonBox QPushButton[text="Cancel"] {
+                background: #ffffff;
+                color: #4b617d;
+                border: 1px solid #ccd6e3;
+            }
+            QDialogButtonBox QPushButton[text="Cancel"]:hover {
+                background: #f2f6fb;
+            }
+        """)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(10)
+
+        head_title = QLabel(title)
+        head_title.setObjectName("dialogTitle")
+        root.addWidget(head_title)
+
+        if subtitle:
+            head_sub = QLabel(subtitle)
+            head_sub.setObjectName("dialogSubtitle")
+            head_sub.setWordWrap(True)
+            root.addWidget(head_sub)
+
+        self.card = QFrame()
+        self.card.setObjectName("dialogCard")
+        self.body = QVBoxLayout(self.card)
+        self.body.setContentsMargins(16, 14, 16, 14)
+        self.body.setSpacing(8)
+        root.addWidget(self.card)
+
+        self.buttons = self._create_buttons()
+        root.addWidget(self.buttons)
+
+    def _create_buttons(self):
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Apply")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        return buttons
+
+    def _add_label(self, text):
+        lbl = QLabel(text)
+        lbl.setObjectName("fieldLabel")
+        self.body.addWidget(lbl)
+        return lbl
+
+    def _add_hint(self, text, warning=False):
+        lbl = QLabel(text)
+        lbl.setObjectName("warningLabel" if warning else "hintLabel")
+        lbl.setWordWrap(True)
+        self.body.addWidget(lbl)
+        return lbl
+
+
+class CustomMessageBox(EaseusStyledDialog):
+    """A custom message box to replace QMessageBox/alert."""
+    def __init__(self, title, message, parent=None):
+        super().__init__(title, "", parent)
+        self.setMinimumWidth(420)
+        msg = QLabel(message)
+        msg.setWordWrap(True)
+        msg.setObjectName("hintLabel")
+        self.body.addWidget(msg)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Done")
+
+
+class ResizeDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Resize / Move Partition", "Set a new target size for this partition.", parent)
+        self._add_label("New size (GB)")
+        self.size_input = QSpinBox()
+        self.size_input.setRange(1, 10240)
+        self.size_input.setValue(10)
+        self.body.addWidget(self.size_input)
+        self._add_hint("Tip: Leave unallocated space for future partitions if needed.")
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"new_size": self.size_input.value() * (1024 ** 3)}
+        return None
+
+
+class FormatDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Format Partition", "Choose filesystem and optional label.", parent)
+        self._add_label("Filesystem")
+        self.fs_combo = QComboBox()
+        self.fs_combo.addItems(["NTFS", "FAT32", "EXFAT", "EXT4"])
+        self.body.addWidget(self.fs_combo)
+        self._add_label("Volume label (optional)")
+        self.label_input = QLineEdit()
+        self.body.addWidget(self.label_input)
+        self.quick_checkbox = QCheckBox("Quick format")
+        self.quick_checkbox.setChecked(True)
+        self.body.addWidget(self.quick_checkbox)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "fs_type": self.fs_combo.currentText(),
+                "label": self.label_input.text().strip(),
+                "quick_format": self.quick_checkbox.isChecked()
+            }
+        return None
+
+
+class CloneDialog(EaseusStyledDialog):
+    def __init__(self, target_disks, parent=None):
+        super().__init__("Clone / Migrate", "Select destination and verification option.", parent)
+        self._add_label("Target disk")
+        self.target_combo = QComboBox()
+        self.target_combo.addItems(target_disks)
+        self.body.addWidget(self.target_combo)
+        self.verify_checkbox = QCheckBox("Verify cloned disk")
+        self.verify_checkbox.setChecked(True)
+        self.body.addWidget(self.verify_checkbox)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "target_disk_id": self.target_combo.currentText(),
+                "verify": self.verify_checkbox.isChecked()
+            }
+        return None
+
+
+class LabelDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Change Label", "Update partition display name.", parent)
+        self._add_label("New volume label")
+        self.label_input = QLineEdit()
+        self.body.addWidget(self.label_input)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            label = self.label_input.text().strip()
+            if not label:
+                return None
+            return {"label": label}
+        return None
+
+
+class CheckFileSystemDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Check File System", "Run consistency checks and optional repair.", parent)
+        self.auto_fix = QCheckBox("Automatically fix file system errors")
+        self.auto_fix.setChecked(True)
+        self.body.addWidget(self.auto_fix)
+        self.recover_bad = QCheckBox("Attempt recovery of bad sectors")
+        self.body.addWidget(self.recover_bad)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "fix_errors": self.auto_fix.isChecked(),
+                "force_dismount": self.recover_bad.isChecked(),
+                "auto_fix": self.auto_fix.isChecked(),
+                "recover_bad_sectors": self.recover_bad.isChecked()
+            }
+        return None
+
+
+class DefragmentDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Defragment", "Choose optimization mode.", parent)
+        self._add_label("Defragmentation method")
+        self.method_combo = QComboBox()
+        self.method_combo.addItems(["Quick", "Full", "Consolidate free space"])
+        self.body.addWidget(self.method_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            method = self.method_combo.currentText().strip().lower()
+            optimize = method in {"full", "consolidate free space"}
+            force_defrag = method == "full"
+            return {
+                "method": self.method_combo.currentText(),
+                "optimize": optimize,
+                "force_defrag": force_defrag,
+            }
+        return None
+
+
+class SetActiveDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Set Active Partition", "Mark this partition as bootable.", parent)
+        self._add_hint("Set this partition as the active (boot) partition?")
+        self._add_hint("Warning: This may affect system bootability.", warning=True)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {}
+        return None
+
+
+class HidePartitionDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Hide Partition", "Control partition visibility in Windows Explorer.", parent)
+        self._add_hint("Hide this partition from Windows Explorer?")
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {}
+        return None
+
+
+class SetReadOnlyDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Set Read-Only", "Protect partition from write operations.", parent)
+        self._add_hint("Set this partition as read-only?")
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {}
+        return None
+
+
+class WipePartitionDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Wipe Partition", "Select secure erase method.", parent)
+        self._add_label("Wipe method")
+        self.method_combo = QComboBox()
+        self.method_combo.addItems(["Zero fill (1 pass)", "DoD 5220.22-M (3 pass)", "Gutmann (35 pass)", "Random data"])
+        self.body.addWidget(self.method_combo)
+        self.verify = QCheckBox("Verify after wipe")
+        self.verify.setChecked(True)
+        self.body.addWidget(self.verify)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            method_text = self.method_combo.currentText().lower()
+            if "gutmann" in method_text:
+                method, passes = "random", 7
+            elif "dod" in method_text:
+                method, passes = "zeros", 3
+            elif "random" in method_text:
+                method, passes = "random", 1
+            else:
+                method, passes = "zeros", 1
+            return {
+                "method": method,
+                "passes": passes,
+                "verify": self.verify.isChecked()
+            }
+        return None
+
+
+class RecoverPartitionDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Recover Partition", "Scan modes for deleted or lost partitions.", parent)
+        self._add_label("Recovery mode")
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Quick scan", "Full scan", "Deep scan"])
+        self.body.addWidget(self.mode_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            mode = self.mode_combo.currentText().lower()
+            if "full" in mode or "deep" in mode:
+                scan_type = "full"
+            else:
+                scan_type = "quick"
+            return {"mode": self.mode_combo.currentText(), "scan_type": scan_type}
+        return None
+
+
+class CloneDiskDialog(EaseusStyledDialog):
+    def __init__(self, disks, parent=None):
+        super().__init__("Clone Disk", "Choose source and destination disks.", parent)
+        self._add_label("Source disk")
+        self.source_combo = QComboBox()
+        self.source_combo.addItems(disks)
+        self.body.addWidget(self.source_combo)
+        self._add_label("Target disk")
+        self.target_combo = QComboBox()
+        self.target_combo.addItems(disks)
+        self.body.addWidget(self.target_combo)
+        self.verify = QCheckBox("Verify after cloning")
+        self.verify.setChecked(True)
+        self.body.addWidget(self.verify)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            source_disk = self.source_combo.currentText()
+            target_disk = self.target_combo.currentText()
+            if not source_disk or not target_disk or source_disk == target_disk:
+                return None
+            return {
+                "source_disk_id": source_disk,
+                "target_disk_id": target_disk,
+                "source_disk": source_disk,
+                "target_disk": target_disk,
+                "verify": self.verify.isChecked()
+            }
+        return None
+
+
+class InitializeDiskDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Initialize Disk", "Select partition style for this disk.", parent)
+        self._add_label("Partition style")
+        self.style_combo = QComboBox()
+        self.style_combo.addItems(["MBR (Master Boot Record)", "GPT (GUID Partition Table)"])
+        self.body.addWidget(self.style_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            style_text = self.style_combo.currentText().lower()
+            target = "mbr" if "mbr" in style_text else "gpt"
+            return {"partition_style": self.style_combo.currentText(), "target_partition_type": target}
+        return None
+
+
+class RebuildMBRDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Rebuild MBR", "Repair damaged or missing master boot record.", parent)
+        self._add_hint("Rebuild Master Boot Record?")
+        self._add_hint("This will rewrite the MBR without affecting partitions.", warning=True)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {}
+        return None
+
+
+class SurfaceTestDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Surface Test", "Run sector scan on selected partition.", parent)
+        self._add_label("Test type")
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(["Quick test", "Full test", "Extended test"])
+        self.body.addWidget(self.type_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            mode = self.type_combo.currentText().lower()
+            scan_type = "full" if "full" in mode or "extended" in mode else "quick"
+            return {"test_type": self.type_combo.currentText(), "scan_type": scan_type}
+        return None
+
+
+class WipeDiskDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Wipe Disk", "Securely erase all sectors on selected disk.", parent)
+        self._add_label("Wipe method")
+        self.method_combo = QComboBox()
+        self.method_combo.addItems(["Zero fill (1 pass)", "DoD 5220.22-M (3 pass)", "Gutmann (35 pass)", "Random data"])
+        self.body.addWidget(self.method_combo)
+        self.verify = QCheckBox("Verify after wipe")
+        self.verify.setChecked(True)
+        self.body.addWidget(self.verify)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            method_text = self.method_combo.currentText().lower()
+            if "gutmann" in method_text:
+                method, passes = "random", 7
+            elif "dod" in method_text:
+                method, passes = "zeros", 3
+            elif "random" in method_text:
+                method, passes = "random", 1
+            else:
+                method, passes = "zero", 1
+            return {
+                "method": method,
+                "passes": passes,
+                "verify": self.verify.isChecked()
+            }
+        return None
+
+
+class ChangeDriveLetterDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Change Drive Letter", "Assign a new letter to selected partition.", parent)
+        self._add_label("New drive letter")
+        self.letter_combo = QComboBox()
+        self.letter_combo.addItems([chr(c) for c in range(ord('C'), ord('Z') + 1)])
+        self.body.addWidget(self.letter_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"drive_letter": self.letter_combo.currentText().upper()}
+        return None
+
+
+class DeletePartitionDialog(EaseusStyledDialog):
+    def __init__(self, parent=None):
+        super().__init__("Delete Partition", "Remove the selected partition.", parent)
+        self._add_hint("Are you sure you want to delete this partition?")
+        self._add_hint("Warning: All data on the partition will be lost.", warning=True)
+        self.wipe = QCheckBox("Wipe partition data (secure erase)")
+        self.body.addWidget(self.wipe)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"wipe_data": self.wipe.isChecked()}
+        return None
