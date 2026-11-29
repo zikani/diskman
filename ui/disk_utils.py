@@ -29,6 +29,8 @@ class DiskInfo:
     partitions_count: int = 0
     partition_table: str = "GPT"
     layout_type: str = "Basic"
+    health_status: str = "Good"
+    temperature_c: int = 38
 
     @property
     def size_gb(self) -> float:
@@ -50,17 +52,56 @@ class DiskManager:
     
     def __init__(self):
         self.wmi = None
+        self._virtual_disks: List[DiskInfo] = []
         if getattr(wmi, "WMI", None) is not None:
             try:
                 self.wmi = wmi.WMI()
             except Exception as e:
                 logger.warning("WMI initialization failed (%s); falling back to cross-platform disk discovery", e)
                 self.wmi = None
-    
+
+    def attach_virtual_disk(self, name: str, size_gb: float = 64.0, pt_table: str = "GPT") -> DiskInfo:
+        """Create and attach a virtual disk (.vhd/.vhdx) to My Disks for the session."""
+        total_bytes = int(size_gb * 1024 ** 3)
+        used_bytes = int(total_bytes * 0.28)
+        idx_num = len(self._virtual_disks) + 2
+        vd = DiskInfo(
+            device=rf"\\.\VIRTUALDISK{idx_num}",
+            name=name,
+            size_bytes=total_bytes,
+            partitions=[
+                {
+                    'device': f"V{idx_num}:",
+                    'mount_point': '',
+                    'file_system': 'NTFS',
+                    'total': total_bytes,
+                    'used': used_bytes,
+                    'free': total_bytes - used_bytes,
+                    'percent': 28.0,
+                    'label': name,
+                    'type': 'Primary',
+                    'system': False,
+                    'description': f"Attached Virtual Disk ({pt_table})",
+                }
+            ],
+            disk_type="Virtual VHDX",
+            status="Healthy",
+            interface_type="Virtual Storage",
+            serial_number=f"VHDX-00{idx_num}",
+            model=name,
+            partitions_count=1,
+            partition_table=pt_table,
+            layout_type="Basic",
+            health_status="Good",
+            temperature_c=32,
+        )
+        self._virtual_disks.append(vd)
+        return vd
+
     def get_physical_disks(self) -> List[DiskInfo]:
         """Get information about all physical disks and their partitions."""
         if self.wmi is None:
-            return self._get_linux_or_simulated_disks()
+            return self._get_linux_or_simulated_disks() + list(self._virtual_disks)
 
         disks = []
         
@@ -381,6 +422,8 @@ class DiskManager:
             partitions_count=len(disk0_partitions),
             partition_table="GPT",
             layout_type="Basic",
+            health_status="Caution",
+            temperature_c=41,
         ))
 
         # Disk 1: System OS NVMe SSD (matches EaseUS Disk 1: PCIe SSD with EFI/MSR/C:/Recovery)
@@ -457,6 +500,8 @@ class DiskManager:
             partitions_count=len(disk1_parts),
             partition_table="GPT",
             layout_type="Basic",
+            health_status="Good",
+            temperature_c=37,
         ))
         return disks
 

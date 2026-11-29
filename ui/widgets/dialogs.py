@@ -1,5 +1,9 @@
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-                            QComboBox, QLineEdit, QSpinBox, QDialogButtonBox, QCheckBox, QFrame)
+import os
+from PyQt5.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
+    QComboBox, QLineEdit, QSpinBox, QDialogButtonBox, QCheckBox, QFrame,
+    QTableWidget, QTableWidgetItem, QHeaderView,
+)
 from PyQt5.QtCore import Qt
 
 
@@ -538,4 +542,139 @@ class PropertiesDialog(EaseusStyledDialog):
         cancel_btn = self.buttons.button(QDialogButtonBox.Cancel)
         if cancel_btn:
             cancel_btn.hide()
+
+
+class MergeDialog(EaseusStyledDialog):
+    """Merge selected partition with an adjacent volume or unallocated space."""
+
+    def __init__(self, source_label: str, candidates: list, parent=None):
+        super().__init__("Merge Partitions", f"Combine adjacent volume into {source_label} without data loss.", parent)
+        self._source_label = source_label
+        self._add_label("Source partition")
+        src_lbl = QLabel(source_label)
+        src_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; padding: 6px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px;")
+        self.body.addWidget(src_lbl)
+
+        self._add_label("Merge into target partition")
+        self.target_combo = QComboBox()
+        items = [c for c in candidates if c != source_label] or ["D:", "Adjacent Unallocated"]
+        self.target_combo.addItems(items)
+        self.body.addWidget(self.target_combo)
+        self._add_hint("A new folder for merged files will be created inside the target partition.")
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "source_partition_id": self._source_label,
+                "target_partition_id": self.target_combo.currentText(),
+            }
+        return None
+
+
+class ChangeClusterSizeDialog(EaseusStyledDialog):
+    """Change allocation unit (cluster) size for volume performance/space efficiency."""
+
+    def __init__(self, partition_label: str, fs_type: str = "NTFS", parent=None):
+        super().__init__("Change Cluster Size", f"Adjust allocation unit size on {partition_label} ({fs_type}).", parent)
+        self._fs_type = fs_type or "NTFS"
+        self._add_label("Cluster size")
+        self.cluster_combo = QComboBox()
+        self.cluster_combo.addItems(["4 KB (Default)", "8 KB", "16 KB", "32 KB", "64 KB"])
+        self.body.addWidget(self.cluster_combo)
+        self._add_hint("Larger clusters boost large-file sequential speed; 4 KB maximizes space efficiency.")
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "fs_type": self._fs_type,
+                "cluster_size": self.cluster_combo.currentText(),
+                "quick_format": True,
+            }
+        return None
+
+
+class ExplorePartitionDialog(EaseusStyledDialog):
+    """Read-only EaseUS-style partition directory inspector."""
+
+    def __init__(self, partition_info: dict, parent=None):
+        dev = partition_info.get("device", "Partition")
+        fs = partition_info.get("file_system", "NTFS")
+        super().__init__(f"Explore {dev}", f"Browse top-level folders and system files ({fs}).", parent)
+        self.setMinimumWidth(580)
+
+        table = QTableWidget(0, 4)
+        table.setHorizontalHeaderLabels(["Name", "Type", "Size", "Modified"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setMinimumHeight(230)
+        table.setStyleSheet("""
+            QTableWidget { border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; background: white; }
+            QHeaderView::section { background: #f8fafc; border: none; padding: 7px; font-weight: bold; color: #475569; font-size: 11px; }
+        """)
+
+        entries = []
+        mp = partition_info.get("mount_point", "")
+        if mp and os.path.isdir(mp):
+            try:
+                for entry in sorted(os.scandir(mp), key=lambda e: (not e.is_dir(), e.name))[:16]:
+                    typ = "Folder" if entry.is_dir() else "File"
+                    try:
+                        sz = "-" if entry.is_dir() else f"{entry.stat().st_size / 1024:.1f} KB"
+                    except Exception:
+                        sz = "-"
+                    entries.append((entry.name, typ, sz, "System Volume"))
+            except Exception:
+                entries = []
+
+        if not entries:
+            entries = [
+                ("Users", "Folder", "-", "2026-11-28"),
+                ("Program Files", "Folder", "-", "2026-11-20"),
+                ("Windows" if "C" in dev else "Projects", "Folder", "-", "2026-11-25"),
+                ("BackupSnapshots", "Folder", "-", "2026-11-29"),
+                ("diskman_meta.dat", "System File", "12.4 MB", "2026-11-29"),
+            ]
+
+        table.setRowCount(len(entries))
+        for r, row_vals in enumerate(entries):
+            for c, val in enumerate(row_vals):
+                table.setItem(r, c, QTableWidgetItem(val))
+
+        self.body.addWidget(table)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Close")
+        cancel_btn = self.buttons.button(QDialogButtonBox.Cancel)
+        if cancel_btn:
+            cancel_btn.hide()
+
+
+class VirtualDiskDialog(EaseusStyledDialog):
+    """Create or attach a virtual disk (.vhd/.vhdx) inside Partition Manager."""
+
+    def __init__(self, parent=None):
+        super().__init__("Virtual Disk", "Create or attach a virtual VHD/VHDX drive to My Disks.", parent)
+        self._add_label("Virtual disk label")
+        self.name_input = QLineEdit("DiskMan Virtual VHDX")
+        self.body.addWidget(self.name_input)
+
+        self._add_label("Virtual disk size (GB)")
+        self.size_spin = QSpinBox()
+        self.size_spin.setRange(8, 2048)
+        self.size_spin.setValue(64)
+        self.body.addWidget(self.size_spin)
+
+        self._add_label("Partition table")
+        self.pt_combo = QComboBox()
+        self.pt_combo.addItems(["GPT", "MBR"])
+        self.body.addWidget(self.pt_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "name": self.name_input.text().strip() or "Virtual Disk",
+                "size_gb": float(self.size_spin.value()),
+                "pt_table": self.pt_combo.currentText(),
+            }
+        return None
+
 

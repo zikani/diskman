@@ -46,11 +46,16 @@ from .widgets import (
     DeletePartitionDialog,
     CreatePartitionDialog,
     PropertiesDialog,
+    MergeDialog,
+    ChangeClusterSizeDialog,
+    ExplorePartitionDialog,
+    VirtualDiskDialog,
 )
 from .widgets.easeus_pages import (
     load_svg_icon,
     format_capacity,
     hex_to_rgba,
+    EaseusTelemetryChip,
     EaseusDiskCard,
     DiscoveryPage,
     DiskClonePage,
@@ -146,7 +151,7 @@ class OperationButton(QPushButton):
         super().__init__(f"  {text}", parent)
         self.color = color
         self.icon_name = icon_name
-        self.setFixedHeight(33)
+        self.setFixedHeight(29)
         self.setCursor(Qt.PointingHandCursor)
 
         icon = load_svg_icon(self.icon_name, color, 16)
@@ -247,6 +252,7 @@ class PartitionManagerPage(QWidget):
     diskSelected = pyqtSignal(str)
     partitionSelected = pyqtSignal(str, str, str)
     queueChanged = pyqtSignal(int)
+    telemetryClicked = pyqtSignal()
 
     def __init__(self, safe_mode: bool = False, debug_mode: bool = False, parent=None):
         super().__init__(parent)
@@ -284,13 +290,26 @@ class PartitionManagerPage(QWidget):
         center_layout.setContentsMargins(24, 16, 20, 12)
         center_layout.setSpacing(12)
 
-        # Header row: My Disks  ....  [Card] [List] [Refresh]
+        # Header row: My Disks  ....  [Virtual Disk v] [Card] [List] [Refresh]
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
         title_lbl = QLabel("My Disks")
         title_lbl.setStyleSheet("font-size: 16px; font-weight: bold; color: #1e293b;")
         top_bar.addWidget(title_lbl)
         top_bar.addStretch()
+
+        self.virtual_disk_btn = QPushButton("Virtual Disk  ▾")
+        self.virtual_disk_btn.setFixedHeight(28)
+        self.virtual_disk_btn.setCursor(Qt.PointingHandCursor)
+        self.virtual_disk_btn.setToolTip("Create or attach a virtual VHD/VHDX disk")
+        self.virtual_disk_btn.setStyleSheet("""
+            QPushButton {
+                background: #eef4fc; color: #334155; border: 1px solid #dbe6f5;
+                border-radius: 5px; font-size: 12px; font-weight: 600; padding: 0 11px;
+            }
+            QPushButton:hover { background: #e1ecfa; color: #1d4ed8; }
+        """)
+        self.virtual_disk_btn.clicked.connect(self._open_virtual_disk_dialog)
 
         self.card_view_btn = self._icon_tool_btn("disk_map", "Graphical Card View", checkable=True, checked=True)
         self.list_view_btn = self._icon_tool_btn("tasks", "List / Table View", checkable=True, checked=False)
@@ -300,6 +319,8 @@ class PartitionManagerPage(QWidget):
         self.list_view_btn.clicked.connect(lambda: self._set_view_mode("list"))
         self.refresh_btn.clicked.connect(self.load_disks)
 
+        top_bar.addWidget(self.virtual_disk_btn)
+        top_bar.addSpacing(4)
         top_bar.addWidget(self.card_view_btn)
         top_bar.addWidget(self.list_view_btn)
         top_bar.addWidget(self.refresh_btn)
@@ -530,13 +551,24 @@ class PartitionManagerPage(QWidget):
         hdr.setSpacing(8)
         self.sidebar_target_icon = QLabel()
         self.sidebar_target_icon.setFixedSize(22, 22)
-        self.sidebar_target_icon.setPixmap(load_svg_icon("disk_management", "#3b82f6", 18).pixmap(18, 18))
+        self.sidebar_target_icon.setPixmap(load_svg_icon("disk_drive", "#334155", 18).pixmap(18, 18))
         hdr.addWidget(self.sidebar_target_icon)
 
         self.partition_label_sidebar = QLabel("Disk 0")
         self.partition_label_sidebar.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
         hdr.addWidget(self.partition_label_sidebar, 1)
         sl.addLayout(hdr)
+
+        # Health + Temperature telemetry chips (EaseUS right panel signature)
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(8)
+        self.health_chip = EaseusTelemetryChip("warning", "Caution", "#f59e0b", 0.50)
+        self.temp_chip = EaseusTelemetryChip("thermometer", "41°C", "#2d7fea", 0.45)
+        self.health_chip.clicked.connect(self.telemetryClicked.emit)
+        self.temp_chip.clicked.connect(self.telemetryClicked.emit)
+        chips_row.addWidget(self.health_chip, 1)
+        chips_row.addWidget(self.temp_chip, 1)
+        sl.addLayout(chips_row)
 
         self.back_to_disk_btn = QPushButton("← Back to Disk Actions")
         self.back_to_disk_btn.setCursor(Qt.PointingHandCursor)
@@ -572,8 +604,8 @@ class PartitionManagerPage(QWidget):
         ops_container = QWidget()
         ops_container.setStyleSheet("background: transparent; border: none;")
         ops_vbox = QVBoxLayout(ops_container)
-        ops_vbox.setContentsMargins(0, 6, 0, 0)
-        ops_vbox.setSpacing(2)
+        ops_vbox.setContentsMargins(0, 2, 0, 0)
+        ops_vbox.setSpacing(1)
 
         self.op_buttons = {}
         self._disk_op_names = [
@@ -588,19 +620,26 @@ class PartitionManagerPage(QWidget):
         ]
         self._part_op_names = [
             ("Create Partition", "create_partition", "#2d7fea", "Create"),
-            ("Resize / Move", "resize_partition", "#2d7fea", "Resize / Move"),
-            ("Clone Partition", "copy_partition", "#3b82f6", "Clone"),
-            ("Format Partition", "format_partition", "#3b82f6", "Format"),
-            ("Delete Partition", "delete_partition", "#e53e3e", "Delete"),
-            ("Change Label", "drive_letter", "#3b82f6", "Change Label"),
-            ("Change Drive Letter", "drive_letter", "#3b82f6", "Change Drive Letter"),
-            ("Check File System", "check_fs", "#3b82f6", "Check File System"),
-            ("Defragment", "defragment", "#3b82f6", "Defragment"),
-            ("Set Active", "set_active", "#3b82f6", "Set Active"),
-            ("Hide Partition", "hide_partition", "#3b82f6", "Hide Partition"),
-            ("Set Read-Only", "info", "#3b82f6", "Set Read-Only"),
-            ("Wipe Partition", "wipe_disk", "#e53e3e", "Wipe Partition"),
-            ("Properties", "properties", "#3b82f6", "Properties"),
+            ("Clone/Migrate OS", "os_migration", "#2d7fea", "Clone/Migrate OS"),
+            ("Resize / Move", "resize_partition", "#2d7fea", "Resize/Move"),
+            ("Clone Partition", "copy_partition", "#2d7fea", "Clone"),
+            ("Delete Partition", "delete_partition", "#2d7fea", "Delete"),
+            ("Merge", "merge_partitions", "#2d7fea", "Merge"),
+            ("Extend/Shrink", "resize_partition", "#2d7fea", "Extend/Shrink"),
+            ("Format Partition", "format_partition", "#2d7fea", "Format"),
+            ("Change Label", "drive_letter", "#2d7fea", "Change Label"),
+            ("Change Drive Letter", "drive_letter", "#2d7fea", "Change Drive Letter"),
+            ("Surface Test", "bad_sectors", "#2d7fea", "Surface Test"),
+            ("Primary to Logical", "primary_logical", "#2d7fea", "Primary to Logical"),
+            ("Change Cluster Size", "cluster_size", "#2d7fea", "Change Cluster Size"),
+            ("Check File System", "check_fs", "#2d7fea", "Check File System"),
+            ("Defragment", "defragment", "#2d7fea", "Defragment"),
+            ("Set Active", "set_active", "#2d7fea", "Set Active"),
+            ("Hide Partition", "hide_partition", "#2d7fea", "Hide Partition"),
+            ("Set Read-Only", "info", "#2d7fea", "Set Read-Only"),
+            ("Explore", "explore", "#2d7fea", "Explore"),
+            ("Wipe Partition", "wipe_disk", "#2d7fea", "Wipe Partition"),
+            ("Properties", "properties", "#2d7fea", "Details"),
         ]
 
         seen = set()
@@ -611,6 +650,8 @@ class PartitionManagerPage(QWidget):
             btn = OperationButton(display_text, icon_name=icon_name, color=color)
             if op_key == "Properties":
                 btn.clicked.connect(self.show_selected_properties_dialog)
+            elif op_key == "Explore":
+                btn.clicked.connect(self._explore_selected_partition)
             else:
                 btn.clicked.connect(lambda _, op=op_key: self.add_pending_operation(op))
             ops_vbox.addWidget(btn)
@@ -717,6 +758,28 @@ class PartitionManagerPage(QWidget):
         if self.selected_disk_device:
             self.on_disk_selected(self.selected_disk_device)
 
+    def _update_telemetry_chips(self, disk):
+        if not disk:
+            return
+        health = getattr(disk, "health_status", "Good")
+        temp = getattr(disk, "temperature_c", 38)
+        if health != "Good":
+            self.health_chip.set_state("warning", health, "#f59e0b")
+        else:
+            self.health_chip.set_state("check_fs", "Good", "#16a34a")
+        self.temp_chip.set_state("thermometer", f"{temp}°C", "#2d7fea")
+
+    def _open_virtual_disk_dialog(self):
+        vals = VirtualDiskDialog(self).get_values()
+        if vals:
+            self.disk_manager.attach_virtual_disk(vals["name"], vals["size_gb"], vals["pt_table"])
+            self.load_disks()
+            self.update_status(f"Attached virtual disk '{vals['name']}' ({vals['size_gb']:.0f} GB, {vals['pt_table']}).")
+
+    def _explore_selected_partition(self):
+        if self.selected_partition_dict:
+            ExplorePartitionDialog(self.selected_partition_dict, self).exec_()
+
     def on_disk_selected(self, disk_device: str):
         """Select a physical disk and show disk-level actions & properties."""
         idx, disk = self._find_disk(disk_device)
@@ -732,7 +795,8 @@ class PartitionManagerPage(QWidget):
             card.set_selection(dev == disk_device, None)
 
         self.partition_label_sidebar.setText(f"Disk {idx}")
-        self.sidebar_target_icon.setPixmap(load_svg_icon("disk_management", "#3b82f6", 18).pixmap(18, 18))
+        self.sidebar_target_icon.setPixmap(load_svg_icon("disk_drive", "#334155", 18).pixmap(18, 18))
+        self._update_telemetry_chips(disk)
         self.back_to_disk_btn.setVisible(False)
 
         disk_ops = {op for op, _, _, _ in self._disk_op_names}
@@ -764,12 +828,18 @@ class PartitionManagerPage(QWidget):
         for dev, card in self._disk_cards.items():
             card.set_selection(dev == disk_device, partition_label if dev == disk_device else None)
 
+        _, disk = self._find_disk(disk_device)
+        self._update_telemetry_chips(disk)
+
         fs = part_dict.get("file_system", "")
-        display = partition_label if partition_type == "Unallocated" else (
-            f"{partition_label} ({fs})" if fs and fs != "N/A" else partition_label
-        )
-        self.partition_label_sidebar.setText(display)
-        self.sidebar_target_icon.setPixmap(load_svg_icon("properties", "#3b82f6", 18).pixmap(18, 18))
+        if partition_type == "Unallocated":
+            sidebar_title = "Unallocated"
+        elif ":" in partition_label and not partition_label.startswith("*:"):
+            sidebar_title = f"Drive ({partition_label})"
+        else:
+            sidebar_title = f"{partition_label} ({fs})" if fs and fs != "N/A" else partition_label
+        self.partition_label_sidebar.setText(sidebar_title)
+        self.sidebar_target_icon.setPixmap(load_svg_icon("disk_drive", "#334155", 18).pixmap(18, 18))
         self.back_to_disk_btn.setVisible(True)
 
         self.update_operation_buttons_state()
@@ -778,7 +848,7 @@ class PartitionManagerPage(QWidget):
         used_b = float(part_dict.get("used", 0) or 0)
         free_b = float(part_dict.get("free", total_b - used_b) or 0)
         pct = (used_b / total_b * 100.0) if total_b > 0 else 0.0
-        status = "Low Free Space" if (partition_type != "Unallocated" and pct >= 85 and total_b >= 2 * 1024**3) else "Healthy"
+        status = "Low Free Space" if (partition_type != "Unallocated" and pct >= 85 and total_b >= 2 * 1024**3 and not partition_label.startswith("*:")) else "Healthy"
         self._render_properties([
             ("Partition", partition_label, "File System", fs or "N/A"),
             ("Label", part_dict.get("label", "N/A"), "Type", f"{partition_type}" + (" (System)" if part_dict.get("system") else "")),
@@ -786,7 +856,7 @@ class PartitionManagerPage(QWidget):
         ])
 
         self.partitionSelected.emit(disk_device, partition_label, partition_type)
-        self.update_status(f"Selected {display} on {disk_device}")
+        self.update_status(f"Selected {sidebar_title} on {disk_device}")
 
     def _render_properties(self, rows):
         while self.props_grid.count():
@@ -843,6 +913,7 @@ class PartitionManagerPage(QWidget):
     def update_operation_buttons_state(self):
         """Show and enable/disable partition actions based on selection."""
         is_unalloc = self.selected_partition_type == "Unallocated"
+        is_sys = bool((self.selected_partition_dict or {}).get("system"))
         part_ops = {op for op, _, _, _ in self._part_op_names}
         availability = self.partition_service.determine_operation_availability(
             self.selected_disk_device,
@@ -854,6 +925,10 @@ class PartitionManagerPage(QWidget):
         for op_name, btn in self.op_buttons.items():
             if is_unalloc:
                 btn.setVisible(op_name in {"Create Partition", "Resize / Move", "Recover Partition", "Properties"})
+            elif op_name == "Clone/Migrate OS":
+                btn.setVisible(is_sys)
+            elif op_name == "Clone Partition":
+                btn.setVisible(not is_sys)
             else:
                 btn.setVisible(op_name in part_ops and op_name != "Create Partition")
             if op_name in availability:
@@ -886,8 +961,15 @@ class PartitionManagerPage(QWidget):
             total_b = (self.selected_partition_dict or {}).get("total", 20 * 1024 ** 3)
             max_gb = max(1, int(total_b / (1024 ** 3)))
             return CreatePartitionDialog(max_gb=max_gb, parent=self).get_values()
-        if operation_name == "Resize / Move":
+        if operation_name in {"Resize / Move", "Extend/Shrink"}:
             return ResizeDialog(self).get_values()
+        if operation_name == "Merge":
+            _, disk = self._find_disk(self.selected_disk_device or "")
+            candidates = [p.get("device") for p in (disk.partitions if disk else []) if p.get("device")]
+            return MergeDialog(self.selected_partition_label, candidates, self).get_values()
+        if operation_name == "Change Cluster Size":
+            fs = (self.selected_partition_dict or {}).get("file_system", "NTFS")
+            return ChangeClusterSizeDialog(self.selected_partition_label, fs, self).get_values()
         if operation_name == "Format Partition":
             return FormatDialog(self).get_values()
         if operation_name == "Clone Partition":
@@ -916,7 +998,7 @@ class PartitionManagerPage(QWidget):
             return WipePartitionDialog(self).get_values()
         if operation_name == "Recover Partition":
             return RecoverPartitionDialog(self).get_values()
-        if operation_name == "Clone Disk":
+        if operation_name in {"Clone Disk", "Clone/Migrate OS"}:
             devices = [disk.device for disk in self._disks or self.disk_manager.get_physical_disks()]
             return CloneDiskDialog(devices, self).get_values()
         if operation_name == "Initialize Disk":
@@ -2001,6 +2083,7 @@ class DiskConverterPage(QWidget):
         self.disk_combo.setFixedWidth(320)
         self.disk_combo.setFixedHeight(32)
         self.disk_combo.setStyleSheet("QComboBox { border: 1px solid #cbd5e1; border-radius: 5px; padding: 0 10px; font-size: 12px; background: white; }")
+        self.disk_combo.currentIndexChanged.connect(self._refresh_target_preview)
         ab_layout.addWidget(self.disk_combo)
         ab_layout.addStretch()
 
@@ -2017,7 +2100,24 @@ class DiskConverterPage(QWidget):
         self.queue_btn.setStyleSheet("QPushButton { background: #2d7fea; color: white; border: none; border-radius: 5px; font-weight: bold; font-size: 12px; padding: 0 16px; } QPushButton:hover { background: #1d6fd8; }")
         self.queue_btn.clicked.connect(self._on_queue_clicked)
         ab_layout.addWidget(self.queue_btn)
+
+        self.target_preview_layout = QVBoxLayout()
+        self.target_preview_layout.setContentsMargins(0, 0, 0, 0)
+        root.addLayout(self.target_preview_layout)
         root.addWidget(action_bar)
+
+    def _refresh_target_preview(self):
+        while self.target_preview_layout.count():
+            item = self.target_preview_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        dev = self.disk_combo.currentData()
+        for idx, disk in enumerate(self._disks):
+            if disk.device == dev:
+                card = EaseusDiskCard(disk, idx)
+                card.set_selection(True)
+                self.target_preview_layout.addWidget(card)
+                break
 
     def _update_converter_stats(self, btn_id):
         src, dst = self._conversion_options.get(btn_id, ("-", "-"))
@@ -2081,11 +2181,14 @@ class DiskConverterPage(QWidget):
 
     def set_disks(self, disks):
         self._disks = disks
+        self.disk_combo.blockSignals(True)
         self.disk_combo.clear()
         for idx, disk in enumerate(disks):
             self.disk_combo.addItem(f"Disk {idx} — {disk.model} ({disk.size_gb:.2f} GB)", disk.device)
         if not disks:
             self.disk_combo.addItem("No disks detected", "")
+        self.disk_combo.blockSignals(False)
+        self._refresh_target_preview()
         self._converter_stats["pending"].setText("0 Queued")
 
     def set_callbacks(self, queue_callback, preview_callback):
@@ -2279,6 +2382,7 @@ class MainWindow(QMainWindow):
         # Wire interactions across pages
         self.partition_page.set_tasks_listener(self.tasks_page)
         self.partition_page.queueChanged.connect(self._on_queue_count_changed)
+        self.partition_page.telemetryClicked.connect(lambda: self._navigate_by_name("Performance"))
         self.discovery_page.navigateRequested.connect(self._navigate_by_name)
         self.disk_clone_page.cloneQueued.connect(self._on_clone_wizard_queued)
         self.disk_converter_page.set_callbacks(self.queue_conversion, self.preview_conversion)
@@ -2326,7 +2430,7 @@ class MainWindow(QMainWindow):
         """)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(14, 0, 8, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         app_badge = QLabel()
         app_badge.setFixedSize(24, 24)
@@ -2335,31 +2439,41 @@ class MainWindow(QMainWindow):
         app_badge.setStyleSheet("background: #2d7fea; border-radius: 5px; border: none;")
         layout.addWidget(app_badge)
 
-        title_lbl = QLabel("DiskMan Partition Manager Free Edition")
+        title_lbl = QLabel("DiskMan Partition Manager")
         title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #1e293b; border: none;")
         layout.addWidget(title_lbl)
+
+        edition_badge = QLabel("Tech" if self.safe_mode else "Pro")
+        edition_badge.setFixedHeight(19)
+        edition_badge.setAlignment(Qt.AlignCenter)
+        edition_badge.setStyleSheet("""
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #8b5cf6);
+            color: #ffffff; border: none; border-radius: 4px;
+            font-size: 10px; font-weight: bold; padding: 0 7px;
+        """)
+        layout.addWidget(edition_badge)
         layout.addStretch()
 
-        # Orange EaseUS-style status / safe-mode pill (turns into Execute Tasks pill when queued)
-        self.header_pill_btn = QPushButton("Safe Mode" if self.safe_mode else "Pro Tools")
-        self.header_pill_btn.setFixedHeight(26)
+        # Dynamic EaseUS pill (Safe Mode indicator / Execute Tasks button)
+        self.header_pill_btn = QPushButton("Safe Mode" if self.safe_mode else "Ready")
+        self.header_pill_btn.setFixedHeight(24)
         self.header_pill_btn.setCursor(Qt.PointingHandCursor)
-        self.header_pill_btn.setIcon(load_svg_icon("info", "#ffffff", 13))
+        self.header_pill_btn.setIcon(load_svg_icon("info", "#ffffff", 12))
         self.header_pill_btn.setStyleSheet("""
             QPushButton {
                 background: #f59e0b; color: white; border: none;
-                border-radius: 13px; font-size: 11px; font-weight: bold; padding: 0 12px;
+                border-radius: 12px; font-size: 11px; font-weight: bold; padding: 0 10px;
             }
             QPushButton:hover { background: #d97706; }
         """)
         self.header_pill_btn.clicked.connect(self._on_header_pill_clicked)
         layout.addWidget(self.header_pill_btn)
 
-        # Header utility icons (Tasks, Notifications/Discovery, Settings)
+        # Header utility icons (Tasks, Notifications bell, Settings box)
         for icon_name, tip, target_name in [
             ("tasks", "Active Tasks Queue", "Active Tasks"),
-            ("info", "System Discovery & Alerts", "Discovery"),
-            ("settings", "Settings & Preferences", "Settings"),
+            ("bell", "System Discovery & Alerts", "Discovery"),
+            ("menu_box", "Settings & Preferences", "Settings"),
         ]:
             ub = QPushButton()
             ub.setFixedSize(28, 28)

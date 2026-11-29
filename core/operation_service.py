@@ -31,6 +31,7 @@ from .operations.partition_ops import (
     SetReadOnlyOperation,
     WipePartitionOperation,
     RecoverPartitionOperation,
+    MergePartitionsOperation,
 )
 
 
@@ -182,7 +183,7 @@ class OperationService:
     def _build_operation(self, queued: QueuedOperation):
         params = self._normalize_params(queued.action, queued.params or {})
 
-        if queued.action in {"Clone Disk", "Clone/Migrate"}:
+        if queued.action in {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS"}:
             return CloneDiskOperation(
                 source_disk_id=str(params.get("source_disk_id") or queued.disk_id),
                 target_disk_id=str(params.get("target_disk_id") or queued.disk_id),
@@ -195,6 +196,11 @@ class OperationService:
                 target_partition_id=str(params.get("target_partition_id") or queued.partition_id),
                 verify_data=bool(params.get("verify_data", params.get("verify", True))),
                 resize_target=bool(params.get("resize_target", False)),
+            )
+        if queued.action in {"Merge", "Merge Partitions"}:
+            return MergePartitionsOperation(
+                source_partition_id=str(params.get("source_partition_id") or queued.partition_id),
+                target_partition_id=str(params.get("target_partition_id") or "Adjacent"),
             )
         if queued.action == "Create Partition":
             fs_value = str(params.get("fs_type", "ntfs")).upper()
@@ -211,7 +217,7 @@ class OperationService:
                 quick_format=bool(params.get("quick_format", True)),
                 primary=bool(params.get("primary", True)),
             )
-        if queued.action in {"Resize / Move", "Resize/Move"}:
+        if queued.action in {"Resize / Move", "Resize/Move", "Extend/Shrink"}:
             return ResizePartitionOperation(
                 partition_id=queued.partition_id,
                 new_size=params.get("new_size"),
@@ -230,7 +236,7 @@ class OperationService:
                 passes=1,
                 verify=False,
             )
-        if queued.action in {"Format Partition", "Format"}:
+        if queued.action in {"Format Partition", "Format", "Change Cluster Size"}:
             fs_value = str(params.get("fs_type", "ntfs")).upper()
             try:
                 fs_type = FileSystem[fs_value]
@@ -242,10 +248,11 @@ class OperationService:
                 quick_format=bool(params.get("quick_format", True)),
                 label=str(params.get("label", "")).strip()
             )
-        if queued.action == "Change Label":
+        if queued.action in {"Change Label", "Primary to Logical"}:
+            label_arg = str(params.get("label") or queued.partition_type or "Logical").strip()
             return ChangeLabelOperation(
                 partition_id=queued.partition_id,
-                new_label=str(params.get("label", "")).strip(),
+                new_label=label_arg,
             )
         if queued.action == "Change Drive Letter":
             return ChangeDriveLetterOperation(

@@ -27,6 +27,10 @@ from .dialogs import (
     DeletePartitionDialog,
     CreatePartitionDialog,
     PropertiesDialog,
+    MergeDialog,
+    ChangeClusterSizeDialog,
+    ExplorePartitionDialog,
+    VirtualDiskDialog,
 )
 
 __all__ = [
@@ -51,4 +55,8 @@ __all__ = [
     'DeletePartitionDialog',
     'CreatePartitionDialog',
     'PropertiesDialog',
+    'MergeDialog',
+    'ChangeClusterSizeDialog',
+    'ExplorePartitionDialog',
+    'VirtualDiskDialog',
 ]

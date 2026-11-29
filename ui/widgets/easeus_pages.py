@@ -138,6 +138,46 @@ def _draw_vector_glyph(p: QPainter, name: str, s: float, fg: QColor):
         p.drawArc(r(0.16, 0.28, 0.68, 0.44), 0, 180 * 16)
         p.drawArc(r(0.16, 0.28, 0.68, 0.44), 180 * 16, 180 * 16)
         p.drawLine(QPointF(0.20 * s, 0.76 * s), QPointF(0.80 * s, 0.24 * s))
+    elif name == "merge_partitions":
+        p.drawRoundedRect(r(0.14, 0.24, 0.30, 0.52), s * 0.04, s * 0.04)
+        p.drawRoundedRect(r(0.56, 0.24, 0.30, 0.52), s * 0.04, s * 0.04)
+        p.drawLine(QPointF(0.36 * s, 0.50 * s), QPointF(0.64 * s, 0.50 * s))
+    elif name == "cluster_size":
+        p.drawRoundedRect(r(0.16, 0.16, 0.28, 0.28), s * 0.04, s * 0.04)
+        p.drawRoundedRect(r(0.56, 0.16, 0.28, 0.28), s * 0.04, s * 0.04)
+        p.drawRoundedRect(r(0.16, 0.56, 0.28, 0.28), s * 0.04, s * 0.04)
+        p.drawRoundedRect(r(0.56, 0.56, 0.28, 0.28), s * 0.04, s * 0.04)
+    elif name == "primary_logical":
+        p.drawLine(QPointF(0.22 * s, 0.22 * s), QPointF(0.22 * s, 0.64 * s))
+        p.drawLine(QPointF(0.22 * s, 0.64 * s), QPointF(0.46 * s, 0.64 * s))
+        p.drawRoundedRect(r(0.50, 0.36, 0.34, 0.44), s * 0.04, s * 0.04)
+    elif name == "explore":
+        p.drawRoundedRect(r(0.14, 0.22, 0.72, 0.52), s * 0.06, s * 0.06)
+        p.drawEllipse(r(0.44, 0.38, 0.26, 0.26))
+        p.drawLine(QPointF(0.66 * s, 0.60 * s), QPointF(0.82 * s, 0.76 * s))
+    elif name == "bell":
+        p.drawArc(r(0.26, 0.18, 0.48, 0.52), 0, 180 * 16)
+        p.drawLine(QPointF(0.26 * s, 0.44 * s), QPointF(0.20 * s, 0.68 * s))
+        p.drawLine(QPointF(0.74 * s, 0.44 * s), QPointF(0.80 * s, 0.68 * s))
+        p.drawLine(QPointF(0.18 * s, 0.68 * s), QPointF(0.82 * s, 0.68 * s))
+        p.drawArc(r(0.42, 0.68, 0.16, 0.14), 180 * 16, 180 * 16)
+    elif name == "menu_box":
+        p.drawRoundedRect(r(0.18, 0.18, 0.64, 0.64), s * 0.08, s * 0.08)
+        poly = QPolygonF([QPointF(0.36 * s, 0.44 * s), QPointF(0.64 * s, 0.44 * s), QPointF(0.50 * s, 0.60 * s)])
+        p.setBrush(QBrush(fg))
+        p.drawPolygon(poly)
+        p.setBrush(Qt.NoBrush)
+    elif name == "thermometer":
+        p.drawRoundedRect(r(0.42, 0.16, 0.16, 0.48), s * 0.08, s * 0.08)
+        p.drawEllipse(r(0.35, 0.58, 0.30, 0.28))
+        p.drawLine(QPointF(0.50 * s, 0.34 * s), QPointF(0.50 * s, 0.68 * s))
+    elif name == "disk_drive":
+        # EaseUS realistic horizontal disk tray glyph
+        p.drawRoundedRect(r(0.12, 0.52, 0.76, 0.32), s * 0.06, s * 0.06)
+        p.drawLine(QPointF(0.14 * s, 0.52 * s), QPointF(0.26 * s, 0.24 * s))
+        p.drawLine(QPointF(0.86 * s, 0.52 * s), QPointF(0.74 * s, 0.24 * s))
+        p.drawLine(QPointF(0.26 * s, 0.24 * s), QPointF(0.74 * s, 0.24 * s))
+        p.drawEllipse(r(0.68, 0.63, 0.10, 0.10))
     else:
         # properties / document card
         p.drawRoundedRect(r(0.20, 0.16, 0.60, 0.68), s * 0.06, s * 0.06)
@@ -243,6 +283,65 @@ def format_capacity(size_bytes: float) -> str:
     return f"{gb:.2f} GB"
 
 
+class EaseusTelemetryChip(QFrame):
+    """Compact EaseUS health/temperature chip with subtle bottom indicator bar."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, icon_type: str, label_text: str, accent: str, fill_ratio: float = 0.55, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.setStyleSheet("""
+            EaseusTelemetryChip {
+                background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;
+            }
+            EaseusTelemetryChip:hover {
+                background: #f1f5f9; border-color: #cbd5e1;
+            }
+        """)
+        vl = QVBoxLayout(self)
+        vl.setContentsMargins(6, 4, 6, 3)
+        vl.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setSpacing(5)
+        self._icon = QLabel()
+        self._icon.setFixedSize(14, 14)
+        self._icon.setAlignment(Qt.AlignCenter)
+        self._text = QLabel(label_text)
+        self._text.setStyleSheet("font-size: 11px; font-weight: 600; color: #334155; border: none; background: transparent;")
+        top.addWidget(self._icon)
+        top.addWidget(self._text, 1)
+        vl.addLayout(top)
+
+        track = QFrame()
+        track.setFixedHeight(3)
+        track.setStyleSheet("background: #e2e8f0; border-radius: 1px; border: none;")
+        tl = QHBoxLayout(track)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self._bar = QFrame()
+        self._bar.setFixedHeight(3)
+        tl.addWidget(self._bar, max(1, int(fill_ratio * 100)))
+        tl.addStretch(max(0, 100 - max(1, int(fill_ratio * 100))))
+        vl.addWidget(track)
+
+        self.set_state(icon_type, label_text, accent)
+
+    def set_state(self, icon_type: str, label_text: str, accent: str):
+        self._text.setText(label_text)
+        self._icon.setPixmap(load_svg_icon(icon_type, accent, 13).pixmap(13, 13))
+        self._icon.setStyleSheet("border: none; background: transparent;")
+        self._bar.setStyleSheet(f"background: {accent}; border-radius: 1px; border: none;")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+
 class EaseusPartitionBlock(QWidget):
     """Single EaseUS-style partition tile: progress bar above + 2-line caption below."""
 
@@ -261,8 +360,8 @@ class EaseusPartitionBlock(QWidget):
         self.is_critical = (not self.is_unallocated) and has_volume and self.pct >= 85.0 and self.total_bytes >= 2 * (1024 ** 3)
         self.selected = False
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumWidth(58)
-        self.setFixedHeight(78)
+        self.setMinimumWidth(64)
+        self.setFixedHeight(84)
 
     def set_selected(self, selected: bool):
         self.selected = selected
@@ -279,9 +378,16 @@ class EaseusPartitionBlock(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         w = self.width()
+        h = self.height()
 
-        # Bar rect (top 30px)
-        bar_rect = QRect(1, 2, max(10, w - 2), 30)
+        # Selection box wrapping the ENTIRE tile (bar + caption), matching EaseUS 100%
+        if self.selected:
+            painter.setPen(QPen(QColor("#2d7fea"), 1.5))
+            painter.setBrush(QBrush(QColor("#f9fbff")))
+            painter.drawRoundedRect(QRectF(1.0, 1.0, max(8.0, w - 2.0), h - 2.0), 5.0, 5.0)
+
+        pad = 6
+        bar_rect = QRect(pad, pad, max(12, w - 2 * pad), 26)
 
         if self.is_unallocated:
             track_color = QColor("#f1f5f9")
@@ -316,12 +422,6 @@ class EaseusPartitionBlock(QWidget):
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(bar_rect, 3, 3)
 
-        # Selection outline around bar
-        if self.selected:
-            painter.setPen(QPen(QColor("#2563eb"), 2))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(bar_rect.adjusted(0, 0, 0, 0), 3, 3)
-
         # Line 1: e.g. "C: (NTFS)" or "Unallocated"
         fs = self.part.get("file_system", "")
         if self.is_unallocated:
@@ -333,10 +433,16 @@ class EaseusPartitionBlock(QWidget):
 
         font1 = QFont("Arial", 9, QFont.Bold)
         painter.setFont(font1)
-        painter.setPen(QPen(QColor("#1e293b" if not self.is_unallocated else "#64748b")))
+        if self.selected and not self.is_unallocated:
+            line1_color = QColor("#2563eb")
+        elif self.is_unallocated:
+            line1_color = QColor("#64748b")
+        else:
+            line1_color = QColor("#1e293b")
+        painter.setPen(QPen(line1_color))
         fm1 = painter.fontMetrics()
-        elided1 = fm1.elidedText(line1, Qt.ElideRight, w - 4)
-        painter.drawText(QRect(2, 37, w - 4, 18), Qt.AlignLeft | Qt.AlignVCenter, elided1)
+        elided1 = fm1.elidedText(line1, Qt.ElideRight, w - 2 * pad)
+        painter.drawText(QRect(pad, 36, w - 2 * pad, 18), Qt.AlignLeft | Qt.AlignVCenter, elided1)
 
         # Line 2: Capacity + optional critical '!' badge
         cap_text = format_capacity(self.total_bytes)
@@ -344,21 +450,21 @@ class EaseusPartitionBlock(QWidget):
         painter.setFont(font2)
         painter.setPen(QPen(QColor("#dc2626" if self.is_critical else "#64748b")))
         fm2 = painter.fontMetrics()
-        max_cap_w = w - 20 if self.is_critical else w - 4
+        max_cap_w = w - 2 * pad - (18 if self.is_critical else 0)
         elided2 = fm2.elidedText(cap_text, Qt.ElideRight, max(20, max_cap_w))
-        painter.drawText(QRect(2, 55, max_cap_w, 16), Qt.AlignLeft | Qt.AlignVCenter, elided2)
+        painter.drawText(QRect(pad, 54, max_cap_w, 16), Qt.AlignLeft | Qt.AlignVCenter, elided2)
 
         if self.is_critical:
             cap_w = min(max_cap_w, fm2.horizontalAdvance(elided2))
-            badge_x = 6 + cap_w
-            if badge_x + 13 <= w:
+            badge_x = pad + 4 + cap_w
+            if badge_x + 13 <= w - 2:
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QBrush(QColor("#dc2626")))
-                painter.drawEllipse(badge_x, 57, 12, 12)
+                painter.drawEllipse(badge_x, 56, 12, 12)
                 painter.setPen(QPen(QColor("#ffffff")))
                 b_font = QFont("Arial", 8, QFont.Bold)
                 painter.setFont(b_font)
-                painter.drawText(QRect(badge_x, 57, 12, 12), Qt.AlignCenter, "!")
+                painter.drawText(QRect(badge_x, 56, 12, 12), Qt.AlignCenter, "!")
 
 
 class EaseusDiskCard(QFrame):
@@ -380,22 +486,21 @@ class EaseusDiskCard(QFrame):
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 12, 16, 10)
+        layout.setSpacing(6)
 
-        # Header row: [Drive Icon] Disk N (Model)  ......  Size Basic, GPT
+        # Header row: [Drive Icon + OS] Disk N (Model) [!] ...... Size Basic, GPT
         hdr = QHBoxLayout()
-        hdr.setSpacing(8)
+        hdr.setSpacing(7)
 
         icon_lbl = QLabel()
         icon_lbl.setFixedSize(22, 22)
-        icon = load_svg_icon("disk_management", "#3b82f6", 18)
+        icon = load_svg_icon("disk_drive", "#334155", 19)
         if not icon.isNull():
-            icon_lbl.setPixmap(icon.pixmap(18, 18))
+            icon_lbl.setPixmap(icon.pixmap(19, 19))
         hdr.addWidget(icon_lbl)
 
         has_system = any(p.get("system") for p in self.disk_info.partitions)
-        sys_badge = ""
         if has_system:
             sys_lbl = QLabel("OS")
             sys_lbl.setFixedSize(22, 16)
@@ -415,6 +520,20 @@ class EaseusDiskCard(QFrame):
         self.model_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
         hdr.addWidget(self.model_lbl)
 
+        has_caution = getattr(self.disk_info, "health_status", "Good") != "Good" or any(
+            (p.get("percent", 0) >= 85 and p.get("total", 0) >= 2 * 1024 ** 3 and not p.get("device", "").startswith("*:"))
+            for p in self.disk_info.partitions
+        )
+        if has_caution:
+            warn_lbl = QLabel("!")
+            warn_lbl.setFixedSize(16, 15)
+            warn_lbl.setAlignment(Qt.AlignCenter)
+            warn_lbl.setToolTip(f"Disk Health: {getattr(self.disk_info, 'health_status', 'Caution')} ({getattr(self.disk_info, 'temperature_c', 41)}°C)")
+            warn_lbl.setStyleSheet(
+                "background: #f59e0b; color: #ffffff; border-radius: 3px; font-size: 10px; font-weight: bold;"
+            )
+            hdr.addWidget(warn_lbl)
+
         hdr.addStretch()
 
         layout_type = getattr(self.disk_info, "layout_type", "Basic")
@@ -427,17 +546,16 @@ class EaseusDiskCard(QFrame):
 
         # Proportional partition blocks row
         bar_row = QHBoxLayout()
-        bar_row.setContentsMargins(24, 0, 0, 0)
-        bar_row.setSpacing(8)
+        bar_row.setContentsMargins(18, 0, 0, 0)
+        bar_row.setSpacing(6)
 
         total_bytes = sum(max(1, int(p.get("total", 0) or 0)) for p in self.disk_info.partitions)
         for part in self.disk_info.partitions:
             block = EaseusPartitionBlock(part)
             block.clicked.connect(self._on_block_clicked)
             part_bytes = max(1, int(part.get("total", 0) or 0))
-            # Use clamped proportional stretch so tiny EFI/MSR partitions remain clearly visible
             raw_pct = (part_bytes / total_bytes) * 100.0 if total_bytes > 0 else 10.0
-            stretch = max(8, int(round(raw_pct)))
+            stretch = max(9, int(round(raw_pct)))
             bar_row.addWidget(block, stretch)
             self.part_blocks[block.label] = block
 
@@ -958,6 +1076,12 @@ class PartitionRecoveryPage(QWidget):
         cl.addWidget(self.scan_btn)
         root.addWidget(ctrl)
 
+        # Selected target disk layout preview
+        self.disk_preview_box = QVBoxLayout()
+        self.disk_preview_box.setContentsMargins(0, 0, 0, 0)
+        root.addLayout(self.disk_preview_box)
+        self.disk_combo.currentIndexChanged.connect(self._refresh_disk_preview)
+
         # Progress bar
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -1008,9 +1132,25 @@ class PartitionRecoveryPage(QWidget):
 
     def refresh_disks(self):
         self._disks = self.disk_manager.get_physical_disks()
+        self.disk_combo.blockSignals(True)
         self.disk_combo.clear()
         for idx, d in enumerate(self._disks):
             self.disk_combo.addItem(f"Disk {idx} — {d.model} ({d.size_gb:.2f} GB)", d.device)
+        self.disk_combo.blockSignals(False)
+        self._refresh_disk_preview()
+
+    def _refresh_disk_preview(self):
+        while self.disk_preview_box.count():
+            item = self.disk_preview_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        dev = self.disk_combo.currentData()
+        for idx, d in enumerate(self._disks):
+            if d.device == dev:
+                card = EaseusDiskCard(d, idx)
+                card.set_selection(True)
+                self.disk_preview_box.addWidget(card)
+                break
 
     def _start_scan(self):
         self._scan_pct = 0
