@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QFrame, QComboBox, QSizePolicy, QScrollArea,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
-    QStatusBar, QProgressBar, QDialog, QMessageBox, QRadioButton,
+    QStatusBar, QProgressBar, QDialog, QRadioButton,
     QButtonGroup, QGridLayout, QFileDialog
 )
 from PyQt5.QtCore import Qt, QSize, QRect, QTimer, pyqtSignal, QCoreApplication, QT_VERSION_STR, PYQT_VERSION_STR
@@ -26,7 +26,9 @@ from core.settings_service import SettingsService
 from .disk_utils import DiskManager, DiskInfo
 from .widgets import (
     CustomMessageBox,
+    ConfirmOperationDialog,
     ResizeDialog,
+    AdjustLayoutDialog,
     FormatDialog,
     CloneDialog,
     LabelDialog,
@@ -50,6 +52,7 @@ from .widgets import (
     ChangeClusterSizeDialog,
     ExplorePartitionDialog,
     VirtualDiskDialog,
+    DiskHealthDialog,
 )
 from .widgets.easeus_pages import (
     load_svg_icon,
@@ -616,7 +619,7 @@ class PartitionManagerPage(QWidget):
             ("Initialize Disk", "convert_gpt↔mbr", "#3b82f6", "Convert / Initialize"),
             ("Rebuild MBR", "boot_manager", "#3b82f6", "Rebuild MBR"),
             ("Recover Partition", "recovery", "#3b82f6", "Partition Recovery"),
-            ("Properties", "properties", "#3b82f6", "Properties"),
+            ("Properties", "properties", "#3b82f6", "Details"),
         ]
         self._part_op_names = [
             ("Create Partition", "create_partition", "#2d7fea", "Create"),
@@ -882,21 +885,29 @@ class PartitionManagerPage(QWidget):
             total_b = float(p.get("total", 0) or 0)
             used_b = float(p.get("used", 0) or 0)
             free_b = float(p.get("free", total_b - used_b) or 0)
+            fs = p.get("file_system", "NTFS") or "NTFS"
             props = [
                 ("Disk Device", self.selected_disk_device),
                 ("Partition", self.selected_partition_label),
                 ("Label", p.get("label", "N/A")),
-                ("File System", p.get("file_system", "N/A")),
+                ("File System", fs),
                 ("Type", p.get("type", "Primary")),
                 ("Mount Point", p.get("mount_point", "Unmounted") or "Unmounted"),
                 ("Total Capacity", format_capacity(total_b)),
                 ("Used Space", format_capacity(used_b)),
                 ("Free Space", format_capacity(free_b)),
             ]
-            PropertiesDialog(f"Properties — {self.selected_partition_label}", props, self).exec_()
+            PropertiesDialog(
+                f"Details - {self.selected_partition_label} ({fs})",
+                props,
+                self,
+                target_info=p,
+            ).exec_()
         else:
             idx, disk = self._find_disk(self.selected_disk_device or "")
             if disk:
+                used_b = sum(float(p.get("used", 0) or 0) for p in (disk.partitions or []))
+                total_b = float(disk.size_bytes or 0)
                 props = [
                     ("Disk", f"Disk {idx}"),
                     ("Device ID", disk.device),
@@ -908,7 +919,18 @@ class PartitionManagerPage(QWidget):
                     ("Serial Number", disk.serial_number),
                     ("Status", disk.status),
                 ]
-                PropertiesDialog(f"Properties — Disk {idx}", props, self).exec_()
+                PropertiesDialog(
+                    f"Details - Disk {idx} ({disk.size_gb:.2f} GB)",
+                    props,
+                    self,
+                    target_info={
+                        "device": f"Disk {idx}",
+                        "file_system": getattr(disk, "partition_table", "GPT"),
+                        "total": total_b,
+                        "used": used_b,
+                        "free": max(0.0, total_b - used_b),
+                    },
+                ).exec_()
 
     def update_operation_buttons_state(self):
         """Show and enable/disable partition actions based on selection."""
@@ -957,28 +979,46 @@ class PartitionManagerPage(QWidget):
             CustomMessageBox("No Selection", "Please select a disk or partition first.", self).exec_()
 
     def _collect_operation_params(self, operation_name: str):
+        idx, disk = self._find_disk(self.selected_disk_device or "")
         if operation_name == "Create Partition":
             total_b = (self.selected_partition_dict or {}).get("total", 20 * 1024 ** 3)
             max_gb = max(1, int(total_b / (1024 ** 3)))
             return CreatePartitionDialog(max_gb=max_gb, parent=self).get_values()
-        if operation_name in {"Resize / Move", "Extend/Shrink"}:
-            return ResizeDialog(self).get_values()
+        if operation_name == "Resize / Move":
+            return ResizeDialog(
+                self,
+                disk_info=disk,
+                disk_index=idx,
+                partition_dict=self.selected_partition_dict,
+            ).get_values()
+        if operation_name == "Extend/Shrink":
+            return AdjustLayoutDialog(
+                disk_info=disk,
+                disk_index=idx,
+                partition_dict=self.selected_partition_dict,
+                parent=self,
+            ).get_values()
         if operation_name == "Merge":
-            _, disk = self._find_disk(self.selected_disk_device or "")
             candidates = [p.get("device") for p in (disk.partitions if disk else []) if p.get("device")]
-            return MergeDialog(self.selected_partition_label, candidates, self).get_values()
+            return MergeDialog(
+                self.selected_partition_label,
+                candidates,
+                self,
+                disk_info=disk,
+                disk_index=idx,
+            ).get_values()
         if operation_name == "Change Cluster Size":
             fs = (self.selected_partition_dict or {}).get("file_system", "NTFS")
             return ChangeClusterSizeDialog(self.selected_partition_label, fs, self).get_values()
         if operation_name == "Format Partition":
-            return FormatDialog(self).get_values()
+            return FormatDialog(self, target_label=self.selected_partition_label).get_values()
         if operation_name == "Clone Partition":
-            devices = [disk.device for disk in self._disks or self.disk_manager.get_physical_disks()]
+            devices = [d.device for d in self._disks or self.disk_manager.get_physical_disks()]
             targets = [dev for dev in devices if dev != self.selected_disk_device]
             if not targets:
                 CustomMessageBox("No Target Disk", "No alternate target disk available for cloning.", self).exec_()
                 return None
-            return CloneDialog(targets, self).get_values()
+            return CloneDialog(targets, self, source_disk_info=disk).get_values()
         if operation_name == "Change Label":
             values = LabelDialog(self).get_values()
             if values is None:
@@ -999,20 +1039,26 @@ class PartitionManagerPage(QWidget):
         if operation_name == "Recover Partition":
             return RecoverPartitionDialog(self).get_values()
         if operation_name in {"Clone Disk", "Clone/Migrate OS"}:
-            devices = [disk.device for disk in self._disks or self.disk_manager.get_physical_disks()]
+            devices = [d.device for d in self._disks or self.disk_manager.get_physical_disks()]
             return CloneDiskDialog(devices, self).get_values()
         if operation_name == "Initialize Disk":
             return InitializeDiskDialog(self).get_values()
         if operation_name == "Rebuild MBR":
             return RebuildMBRDialog(self).get_values()
         if operation_name == "Surface Test":
-            return SurfaceTestDialog(self).get_values()
+            part_bytes = float((self.selected_partition_dict or {}).get("total", 0) or 0)
+            target_bytes = part_bytes or (float(disk.size_bytes) if disk else 0)
+            return SurfaceTestDialog(
+                self,
+                target_name=self.selected_partition_label,
+                total_bytes=target_bytes,
+            ).get_values()
         if operation_name in {"Wipe Disk", "Delete All"}:
             return WipeDiskDialog(self).get_values()
         if operation_name == "Change Drive Letter":
             return ChangeDriveLetterDialog(self).get_values()
         if operation_name == "Delete Partition":
-            return DeletePartitionDialog(self).get_values()
+            return DeletePartitionDialog(self.selected_partition_label, self).get_values()
         return {}
 
     def update_apply_button_state(self):
@@ -1083,13 +1129,14 @@ class PartitionManagerPage(QWidget):
             return
         summary = "The following operations will be executed:\n\n" + self.partition_service.get_operation_summary()
         summary += "\n\nDo you want to continue?"
-        confirm_dialog = QMessageBox(self)
-        confirm_dialog.setWindowTitle("Execute Pending Operations")
-        confirm_dialog.setText(summary)
-        confirm_dialog.setIcon(QMessageBox.Warning)
-        confirm_dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        confirm_dialog.setDefaultButton(QMessageBox.No)
-        if confirm_dialog.exec_() == QMessageBox.Yes:
+        confirm_dialog = ConfirmOperationDialog(
+            "Execute Pending Operations",
+            "Do you want to apply the queued operations?",
+            summary,
+            warning=True,
+            parent=self,
+        )
+        if confirm_dialog.exec_() == QDialog.Accepted:
             self.apply_operations()
         else:
             self.update_status("Operations cancelled by user.")
@@ -2382,7 +2429,7 @@ class MainWindow(QMainWindow):
         # Wire interactions across pages
         self.partition_page.set_tasks_listener(self.tasks_page)
         self.partition_page.queueChanged.connect(self._on_queue_count_changed)
-        self.partition_page.telemetryClicked.connect(lambda: self._navigate_by_name("Performance"))
+        self.partition_page.telemetryClicked.connect(self._open_disk_health_dialog)
         self.discovery_page.navigateRequested.connect(self._navigate_by_name)
         self.disk_clone_page.cloneQueued.connect(self._on_clone_wizard_queued)
         self.disk_converter_page.set_callbacks(self.queue_conversion, self.preview_conversion)
@@ -2648,12 +2695,21 @@ class MainWindow(QMainWindow):
             "Created rescue media (simulated)",
         )
 
+    def _open_disk_health_dialog(self):
+        disks = self.partition_page._disks or self.disk_manager.get_physical_disks()
+        DiskHealthDialog(
+            disks=disks,
+            initial_disk_device=self.partition_page.selected_disk_device,
+            performance_service=self.performance_page.performance_service,
+            parent=self,
+        ).exec_()
+
     def on_toolkit_tool_launched(self, tool_name):
         if tool_name == "Disk Speed Test":
             self._navigate_by_name("Performance")
             return
         if tool_name == "S.M.A.R.T. Health Check":
-            self._navigate_by_name("Performance")
+            self._open_disk_health_dialog()
             return
         if tool_name == "Partition Recovery":
             self._navigate_by_name("Partition Recovery")

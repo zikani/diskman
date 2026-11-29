@@ -1,183 +1,1684 @@
 import os
+import math
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QComboBox, QLineEdit, QSpinBox, QDialogButtonBox, QCheckBox, QFrame,
-    QTableWidget, QTableWidgetItem, QHeaderView,
+    QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QFrame,
+    QTableWidget, QTableWidgetItem, QHeaderView, QStackedWidget,
+    QWidget, QGridLayout, QSizePolicy,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QRect, QRectF, QPointF, QTimer, pyqtSignal, QSize
+from PyQt5.QtGui import (
+    QPainter, QPen, QBrush, QColor, QFont, QFontMetrics,
+    QLinearGradient, QPainterPath,
+)
 
+from .easeus_pages import load_svg_icon, format_capacity, hex_to_rgba
+
+
+# ---------------------------------------------------------------------------
+# Reusable Frameless EaseUS Helper Widgets
+# ---------------------------------------------------------------------------
+
+class DonutUsageWidget(QWidget):
+    """Smooth EaseUS-style ring chart for the Details -> Usage tab."""
+
+    def __init__(self, used_bytes: float, total_bytes: float, parent=None):
+        super().__init__(parent)
+        self.used_bytes = max(0.0, float(used_bytes or 0.0))
+        self.total_bytes = max(1.0, float(total_bytes or 1.0))
+        self.setFixedSize(138, 138)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        rect = QRectF(14, 14, self.width() - 28, self.height() - 28)
+        thickness = 15
+
+        # Unused / track ring
+        pen_bg = QPen(QColor("#e8eef7"), thickness, Qt.SolidLine, Qt.FlatCap)
+        painter.setPen(pen_bg)
+        painter.drawEllipse(rect)
+
+        # Used arc (starts at 12 o'clock, clockwise)
+        ratio = min(1.0, max(0.0, self.used_bytes / self.total_bytes))
+        span = -int(round(ratio * 360 * 16))
+        if span != 0:
+            pen_fg = QPen(QColor("#5d93f5"), thickness, Qt.SolidLine, Qt.FlatCap)
+            painter.setPen(pen_fg)
+            painter.drawArc(rect, 90 * 16, span)
+
+        # Center text: "Total" / capacity
+        painter.setPen(QColor("#1e293b"))
+        painter.setFont(QFont("Arial", 9, QFont.Bold))
+        painter.drawText(
+            QRect(16, self.height() // 2 - 20, self.width() - 32, 18),
+            Qt.AlignCenter,
+            "Total",
+        )
+        painter.setFont(QFont("Arial", 10, QFont.Bold))
+        painter.drawText(
+            QRect(12, self.height() // 2 - 2, self.width() - 24, 22),
+            Qt.AlignCenter,
+            format_capacity(self.total_bytes),
+        )
+
+
+class RadialGaugeWidget(QWidget):
+    """Speedometer / temperature gauge used inside EaseUS DiskHealth cards."""
+
+    def __init__(self, mode: str = "status", percent: float = 0.65,
+                 accent: str = "#ea580c", parent=None):
+        super().__init__(parent)
+        self.mode = mode  # "status" or "temp"
+        self.percent = max(0.05, min(0.95, float(percent)))
+        self.accent = accent
+        self.setFixedSize(54, 72)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+
+        if self.mode == "status":
+            cx, cy = w - 4, h // 2
+            radius = 30
+            arc_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
+
+            grad = QLinearGradient(0, 0, 0, h)
+            if self.accent == "#ea580c":
+                grad.setColorAt(0.0, QColor("#fb923c"))
+                grad.setColorAt(1.0, QColor("#ea580c"))
+            else:
+                grad.setColorAt(0.0, QColor("#4ade80"))
+                grad.setColorAt(1.0, QColor("#16a34a"))
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(grad))
+            painter.drawPie(arc_rect, 90 * 16, 180 * 16)
+
+            inner_r = 12
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
+
+            # Needle pointing left-ish (or tuned by percent)
+            angle_deg = 125 + self.percent * 110
+            rad = math.radians(angle_deg)
+            nx = cx + math.cos(rad) * (radius - 2)
+            ny = cy - math.sin(rad) * (radius - 2)
+            painter.setPen(QPen(QColor("#ffffff"), 2.2, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(cx, cy), QPointF(nx, ny))
+        else:
+            cx, cy = w - 4, h // 2
+            radius = 30
+            arc_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
+
+            grad = QLinearGradient(0, 0, 0, h)
+            grad.setColorAt(0.0, QColor("#38bdf8"))
+            grad.setColorAt(1.0, QColor("#1d74f5"))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(grad))
+            painter.drawPie(arc_rect, 90 * 16, 180 * 16)
+
+            # White tick marks around left rim
+            painter.setPen(QPen(QColor(255, 255, 255, 190), 1.1))
+            for deg in range(100, 265, 10):
+                rad = math.radians(deg)
+                x1 = cx + math.cos(rad) * (radius - 6)
+                y1 = cy - math.sin(rad) * (radius - 6)
+                x2 = cx + math.cos(rad) * (radius - 1)
+                y2 = cy - math.sin(rad) * (radius - 1)
+                painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+            inner_r = 14
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(QColor("#eff6ff")))
+            painter.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
+
+            # Needle knob on left edge
+            angle_deg = 135 + self.percent * 90
+            rad = math.radians(angle_deg)
+            kx = cx + math.cos(rad) * radius
+            ky = cy - math.sin(rad) * radius
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawLine(QPointF(cx, cy), QPointF(kx, ky))
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.setPen(QPen(QColor("#1d74f5"), 1.5))
+            painter.drawEllipse(QPointF(kx, ky), 4, 4)
+
+
+class SectorGridWidget(QWidget):
+    """Dense EaseUS Surface Test block grid (scanned blue, bad red, pending gray)."""
+
+    def __init__(self, cols: int = 58, rows: int = 16, parent=None):
+        super().__init__(parent)
+        self.cols = cols
+        self.rows = rows
+        self.total_blocks = cols * rows
+        self.scanned_blocks = 3
+        self.bad_indices = set()
+        self.setMinimumHeight(rows * 9 + 8)
+
+    def set_progress(self, ratio: float, bad_indices=None):
+        self.scanned_blocks = max(0, min(self.total_blocks, int(round(ratio * self.total_blocks))))
+        if bad_indices is not None:
+            self.bad_indices = set(bad_indices)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        cell_w = max(5, (self.width() - 8) // self.cols)
+        cell_h = max(5, (self.height() - 6) // self.rows)
+        box = max(4, min(cell_w, cell_h) - 2)
+        step_x = (self.width() - 4) / max(1, self.cols)
+        step_y = (self.height() - 4) / max(1, self.rows)
+
+        idx = 0
+        for r in range(self.rows):
+            y = int(2 + r * step_y)
+            for c in range(self.cols):
+                x = int(2 + c * step_x)
+                if idx in self.bad_indices:
+                    color = QColor("#ef4444")
+                elif idx < self.scanned_blocks:
+                    color = QColor("#1d74f5")
+                else:
+                    color = QColor("#d9dde3")
+                painter.fillRect(x, y, box, box, color)
+                idx += 1
+
+
+class InteractivePartitionHandleBar(QWidget):
+    """Draggable left/right handle bar matching Resize/Move Step 2 (resize_88003123.JPG)."""
+    sizeChanged = pyqtSignal(float)
+
+    def __init__(self, total_envelope_gb: float, min_gb: float, current_gb: float,
+                 is_low_space: bool = False, parent=None):
+        super().__init__(parent)
+        self.total_gb = max(1.0, float(total_envelope_gb))
+        self.min_gb = max(0.5, min(float(min_gb), self.total_gb * 0.9))
+        self.is_low_space = is_low_space
+
+        cur = max(self.min_gb, min(float(current_gb), self.total_gb))
+        self.start_ratio = 0.0
+        self.end_ratio = max(0.08, min(1.0, cur / self.total_gb))
+        self._dragging = None  # "left" or "right"
+        self.setFixedHeight(58)
+        self.setMouseTracking(True)
+
+    def current_gb(self) -> float:
+        return max(self.min_gb, (self.end_ratio - self.start_ratio) * self.total_gb)
+
+    def unallocated_before_gb(self) -> float:
+        return max(0.0, self.start_ratio * self.total_gb)
+
+    def unallocated_after_gb(self) -> float:
+        return max(0.0, (1.0 - self.end_ratio) * self.total_gb)
+
+    def set_target_gb(self, new_gb: float):
+        clamped = max(self.min_gb, min(self.total_gb, float(new_gb)))
+        span = clamped / self.total_gb
+        if self.start_ratio + span > 1.0:
+            self.start_ratio = max(0.0, 1.0 - span)
+        self.end_ratio = min(1.0, self.start_ratio + span)
+        self.update()
+
+    def _track_rect(self) -> QRectF:
+        return QRectF(14, 14, max(40, self.width() - 28), 30)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        outer = QRectF(1, 2, self.width() - 2, self.height() - 4)
+        painter.setPen(QPen(QColor("#cbd5e1"), 1))
+        painter.setBrush(QBrush(QColor("#ffffff")))
+        painter.drawRoundedRect(outer, 5, 5)
+
+        tr = self._track_rect()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor("#eef2f6")))
+        painter.drawRoundedRect(tr, 4, 4)
+
+        x1 = tr.left() + self.start_ratio * tr.width()
+        x2 = tr.left() + self.end_ratio * tr.width()
+        if x2 - x1 < 22:
+            x2 = min(tr.right(), x1 + 22)
+        bar = QRectF(x1, tr.top(), x2 - x1, tr.height())
+
+        fill = QColor("#f47a7a") if self.is_low_space else QColor("#679ef6")
+        painter.setBrush(QBrush(fill))
+        painter.setPen(QPen(QColor("#1d74f5"), 1.6))
+        painter.drawRoundedRect(bar, 4, 4)
+
+        # Left & Right circular drag dot handles
+        for hx in (bar.left(), bar.right()):
+            cy = bar.center().y()
+            painter.setPen(QPen(QColor("#1e293b"), 1.5))
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.drawEllipse(QPointF(hx, cy), 5.5, 5.5)
+            painter.setPen(QPen(QColor("#1e293b"), 1.3))
+            painter.drawLine(QPointF(hx - 1.5, cy - 2.5), QPointF(hx - 1.5, cy + 2.5))
+            painter.drawLine(QPointF(hx + 1.5, cy - 2.5), QPointF(hx + 1.5, cy + 2.5))
+
+    def mousePressEvent(self, event):
+        tr = self._track_rect()
+        x1 = tr.left() + self.start_ratio * tr.width()
+        x2 = tr.left() + self.end_ratio * tr.width()
+        px = event.pos().x()
+        if abs(px - x1) <= 12:
+            self._dragging = "left"
+        elif abs(px - x2) <= 12:
+            self._dragging = "right"
+        else:
+            self._dragging = None
+
+    def mouseMoveEvent(self, event):
+        tr = self._track_rect()
+        x1 = tr.left() + self.start_ratio * tr.width()
+        x2 = tr.left() + self.end_ratio * tr.width()
+        px = event.pos().x()
+        if self._dragging is None:
+            if abs(px - x1) <= 12 or abs(px - x2) <= 12:
+                self.setCursor(Qt.SizeHorCursor)
+            else:
+                self.setCursor(Qt.ArrowCursor)
+            return
+
+        ratio = max(0.0, min(1.0, (px - tr.left()) / max(1.0, tr.width())))
+        min_span = max(0.06, self.min_gb / self.total_gb)
+        if self._dragging == "left":
+            self.start_ratio = min(ratio, self.end_ratio - min_span)
+        elif self._dragging == "right":
+            self.end_ratio = max(ratio, self.start_ratio + min_span)
+        self.update()
+        self.sizeChanged.emit(self.current_gb())
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = None
+
+
+class DialogPartitionTile(QFrame):
+    """Single partition tile for DialogDiskStrip (selectable, checkable, or handle-resizable)."""
+    clicked = pyqtSignal(dict)
+    toggled = pyqtSignal(dict, bool)
+    sizeAdjusted = pyqtSignal(float)
+
+    def __init__(self, part: dict, checkable: bool = False, checked: bool = False,
+                 disabled_check: bool = False, show_handles: bool = False, parent=None):
+        super().__init__(parent)
+        self.part = part
+        self.checkable = checkable
+        self.checked = checked
+        self.disabled_check = disabled_check
+        self.selected = False
+        self.show_handles = show_handles
+        self._dragging = False
+        self.setMinimumWidth(66)
+        self.setFixedHeight(64)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_selected(self, selected: bool, show_handles: bool = False):
+        self.selected = selected
+        self.show_handles = show_handles
+        self.update()
+
+    def set_checked(self, checked: bool):
+        self.checked = checked
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+
+        if self.selected or self.checked:
+            painter.setPen(QPen(QColor("#1d74f5"), 1.6))
+            painter.setBrush(QBrush(QColor("#f9fbff")))
+            painter.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 4, 4)
+
+        ptype = self.part.get("type", "Primary")
+        dev = self.part.get("device", "")
+        fs = self.part.get("file_system", "")
+        total_b = float(self.part.get("total", 0) or 0)
+        used_b = float(self.part.get("used", 0) or 0)
+        pct = (used_b / total_b) if total_b > 0 else 0.0
+        is_low = (
+            ptype != "Unallocated"
+            and pct >= 0.85
+            and total_b >= 2 * 1024 ** 3
+            and not dev.startswith("*:")
+        )
+
+        # Title line
+        if ptype == "Unallocated":
+            title_txt = "Unallocated"
+        elif dev.startswith("*:"):
+            title_txt = f"*: ({fs})" if fs and fs != "N/A" else "*:"
+        else:
+            title_txt = f"{dev} ({fs})" if fs and fs != "N/A" else dev
+
+        right_pad = 22 if self.checkable else 6
+        painter.setFont(QFont("Arial", 9, QFont.Bold if (self.selected or self.checked) else QFont.Medium))
+        painter.setPen(QColor("#1d74f5" if (self.selected or self.checked) else "#1e293b"))
+        fm = QFontMetrics(painter.font())
+        elided_title = fm.elidedText(title_txt, Qt.ElideRight, max(20, w - 12 - right_pad))
+        painter.drawText(QRect(7, 4, max(20, w - 12 - right_pad), 16), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
+
+        # Optional Merge checkbox (top-right corner, matching merge_8dd8a5e8.JPG)
+        if self.checkable and ptype != "Unallocated":
+            cb_rect = QRectF(w - 19, 5, 13, 13)
+            if self.checked:
+                bg = QColor("#94a3b8") if self.disabled_check else QColor("#1d74f5")
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(bg))
+                painter.drawRoundedRect(cb_rect, 2.5, 2.5)
+                painter.setPen(QPen(QColor("#ffffff"), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.drawLine(QPointF(w - 16, 11.5), QPointF(w - 13.5, 14))
+                painter.drawLine(QPointF(w - 13.5, 14), QPointF(w - 9, 8.5))
+            else:
+                painter.setPen(QPen(QColor("#94a3b8"), 1.2))
+                painter.setBrush(QBrush(QColor("#ffffff")))
+                painter.drawRoundedRect(cb_rect, 2.5, 2.5)
+
+        # Usage bar (middle)
+        bar_rect = QRectF(7, 25, max(16, w - 14), 13)
+        if ptype == "Unallocated":
+            painter.setPen(QPen(QColor("#cbd5e1"), 1, Qt.DashLine))
+            painter.setBrush(QBrush(QColor("#eef2f6")))
+            painter.drawRoundedRect(bar_rect, 3, 3)
+        else:
+            bg_c = QColor("#fbe0e0") if is_low else QColor("#e5eefc")
+            fg_c = QColor("#f27979") if is_low else QColor("#679ef6")
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(bg_c))
+            painter.drawRoundedRect(bar_rect, 3, 3)
+            fill_w = max(8.0, min(bar_rect.width(), bar_rect.width() * pct))
+            painter.setBrush(QBrush(fg_c))
+            painter.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), fill_w, bar_rect.height()), 3, 3)
+
+            if self.show_handles:
+                for hx in (bar_rect.left(), bar_rect.right()):
+                    cy = bar_rect.center().y()
+                    painter.setPen(QPen(QColor("#1e293b"), 1.4))
+                    painter.setBrush(QBrush(QColor("#ffffff")))
+                    painter.drawEllipse(QPointF(hx, cy), 4.5, 4.5)
+
+        # Size line (bottom)
+        painter.setFont(QFont("Arial", 8))
+        painter.setPen(QColor("#dc2626") if is_low else QColor("#64748b"))
+        painter.drawText(QRect(7, 43, max(20, w - 14), 16), Qt.AlignLeft | Qt.AlignVCenter, format_capacity(total_b))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self.show_handles and (event.pos().x() <= 14 or event.pos().x() >= self.width() - 14):
+                self._dragging = True
+                return
+            if self.checkable and not self.disabled_check and self.part.get("type") != "Unallocated":
+                self.checked = not self.checked
+                self.update()
+                self.toggled.emit(self.part, self.checked)
+            self.clicked.emit(self.part)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and self.show_handles:
+            total_gb = max(1.0, float(self.part.get("total", 0)) / (1024 ** 3))
+            ratio = max(0.3, min(1.3, event.pos().x() / max(1.0, float(self.width()))))
+            self.sizeAdjusted.emit(round(total_gb * ratio, 2))
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+
+
+class DialogDiskStrip(QFrame):
+    """Compact horizontal EaseUS disk layout strip used inside dialogs."""
+    partitionSelected = pyqtSignal(dict)
+    selectionCheckedChanged = pyqtSignal(list)
+    partitionResized = pyqtSignal(float)
+
+    def __init__(self, disk_info, disk_index: int = 0, checkable_parts: bool = False,
+                 locked_source_label: str = "", resizable_handles: bool = False,
+                 compact_header: bool = True, parent=None):
+        super().__init__(parent)
+        self.disk_info = disk_info
+        self.disk_index = disk_index
+        self.checkable_parts = checkable_parts
+        self.locked_source_label = locked_source_label
+        self.resizable_handles = resizable_handles
+        self.tiles = []
+
+        self.setObjectName("dialogDiskStrip")
+        self.setStyleSheet("""
+            QFrame#dialogDiskStrip {
+                background: #ffffff;
+                border: 1px solid #d8e1ec;
+                border-radius: 6px;
+            }
+        """)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        if disk_info is not None:
+            left = QFrame()
+            left.setFixedWidth(96)
+            left.setStyleSheet("border: none; background: transparent;")
+            ll = QVBoxLayout(left)
+            ll.setContentsMargins(0, 2, 4, 2)
+            ll.setSpacing(2)
+            d_lbl = QLabel(f"Disk {disk_index}")
+            d_lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #1e293b; border: none;")
+            sz_lbl = QLabel(f"{disk_info.size_gb:.2f} GB")
+            sz_lbl.setStyleSheet("font-size: 10px; color: #64748b; border: none;")
+            tb_lbl = QLabel(f"{getattr(disk_info, 'layout_type', 'Basic')}, {getattr(disk_info, 'partition_table', 'GPT')}")
+            tb_lbl.setStyleSheet("font-size: 10px; color: #64748b; border: none;")
+            ll.addWidget(d_lbl)
+            ll.addWidget(sz_lbl)
+            ll.addWidget(tb_lbl)
+            ll.addStretch()
+            layout.addWidget(left)
+
+            parts = disk_info.partitions or []
+            total_bytes = sum(max(1, p.get("total", 1)) for p in parts) or 1
+            for p in parts:
+                dev = p.get("device", "")
+                is_locked = bool(locked_source_label and dev == locked_source_label)
+                tile = DialogPartitionTile(
+                    p,
+                    checkable=checkable_parts,
+                    checked=is_locked,
+                    disabled_check=is_locked,
+                    show_handles=False,
+                )
+                tile.clicked.connect(self._on_tile_clicked)
+                tile.toggled.connect(self._on_tile_toggled)
+                tile.sizeAdjusted.connect(self.partitionResized.emit)
+                weight = max(12, min(65, int(round((p.get("total", 0) / total_bytes) * 100))))
+                layout.addWidget(tile, weight)
+                self.tiles.append(tile)
+        else:
+            empty = QLabel("No physical disk preview available.")
+            empty.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+            layout.addWidget(empty)
+
+    def select_partition_by_label(self, label: str):
+        for tile in self.tiles:
+            match = (tile.part.get("device") == label)
+            tile.set_selected(match, show_handles=(match and self.resizable_handles))
+
+    def _on_tile_clicked(self, part: dict):
+        dev = part.get("device", "")
+        if not self.checkable_parts:
+            for tile in self.tiles:
+                is_me = (tile.part is part or (dev and tile.part.get("device") == dev))
+                tile.set_selected(is_me, show_handles=(is_me and self.resizable_handles))
+        self.partitionSelected.emit(part)
+
+    def _on_tile_toggled(self, part: dict, state: bool):
+        checked = [t.part for t in self.tiles if t.checked]
+        self.selectionCheckedChanged.emit(checked)
+
+
+# ---------------------------------------------------------------------------
+# Frameless Base Dialog
+# ---------------------------------------------------------------------------
 
 class EaseusStyledDialog(QDialog):
-    """Shared EaseUS-inspired visual style for all operation dialogs."""
-    def __init__(self, title, subtitle="", parent=None):
+    """Shared EaseUS-inspired FRAMELESS dialog base across every action & tool."""
+
+    def __init__(self, title, subtitle="", parent=None, show_help: bool = True,
+                 menu_button: bool = False, width: int = 580):
         super().__init__(parent)
+        self._drag_pos = None
         self.setWindowTitle(title)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setModal(True)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(width)
+        self.setObjectName("framelessDialog")
         self.setStyleSheet("""
-            QDialog {
-                background: #f5f8fc;
-            }
-            QFrame#dialogCard {
-                background: #ffffff;
-                border: 1px solid #dce4ef;
-                border-radius: 10px;
-            }
-            QLabel#dialogTitle {
-                font-size: 21px;
-                font-weight: 700;
-                color: #25364d;
+            QDialog#framelessDialog {
+                background-color: #ffffff;
+                border: 1px solid #cfd8e3;
             }
             QLabel#dialogSubtitle {
                 font-size: 12px;
-                color: #6c7d90;
+                color: #64748b;
+                border: none;
             }
             QLabel#fieldLabel {
                 font-size: 12px;
                 font-weight: 600;
-                color: #37475a;
-                margin-top: 4px;
+                color: #334155;
+                border: none;
             }
             QLabel#hintLabel {
                 font-size: 12px;
-                color: #7a8a9d;
+                color: #475569;
+                border: none;
             }
             QLabel#warningLabel {
                 font-size: 12px;
-                color: #cc7a00;
+                color: #d97706;
                 font-weight: 600;
-            }
-            QComboBox, QLineEdit, QSpinBox {
-                min-height: 34px;
-                border: 1px solid #ccd6e3;
-                border-radius: 6px;
-                padding: 0 10px;
-                background: #f7faff;
-                color: #1f2d3d;
-                font-size: 13px;
-            }
-            QComboBox:hover, QLineEdit:hover, QSpinBox:hover {
-                border: 1px solid #9fb8da;
-            }
-            QComboBox:focus, QLineEdit:focus, QSpinBox:focus {
-                border: 1px solid #2d7fea;
-                background: #ffffff;
-            }
-            QCheckBox {
-                font-size: 13px;
-                color: #324256;
-                spacing: 8px;
-            }
-            QDialogButtonBox QPushButton {
-                min-width: 108px;
-                min-height: 34px;
-                border-radius: 6px;
-                padding: 0 14px;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            QDialogButtonBox QPushButton[text="Apply"] {
-                background: #2d7fea;
-                color: white;
                 border: none;
             }
-            QDialogButtonBox QPushButton[text="Apply"]:hover {
-                background: #216ed2;
-            }
-            QDialogButtonBox QPushButton[text="Cancel"] {
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
+                min-height: 32px;
+                border: 1px solid #d5dde7;
+                border-radius: 4px;
+                padding: 0 10px;
                 background: #ffffff;
-                color: #4b617d;
-                border: 1px solid #ccd6e3;
+                color: #1e293b;
+                font-size: 12px;
             }
-            QDialogButtonBox QPushButton[text="Cancel"]:hover {
-                background: #f2f6fb;
+            QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+                border: 1px solid #93c5fd;
+            }
+            QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+                border: 1px solid #1d74f5;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 24px;
+                background: transparent;
+            }
+            QSpinBox::up-button, QDoubleSpinBox::up-button {
+                subcontrol-origin: border;
+                subcontrol-position: top right;
+                width: 22px;
+                border: none;
+                background: transparent;
+                border-top-right-radius: 4px;
+            }
+            QSpinBox::down-button, QDoubleSpinBox::down-button {
+                subcontrol-origin: border;
+                subcontrol-position: bottom right;
+                width: 22px;
+                border: none;
+                background: transparent;
+                border-bottom-right-radius: 4px;
+            }
+            QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+            QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
+                background: #eef2f7;
+            }
+            QCheckBox {
+                font-size: 12px;
+                color: #1e293b;
+                spacing: 8px;
             }
         """)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
 
-        head_title = QLabel(title)
-        head_title.setObjectName("dialogTitle")
-        root.addWidget(head_title)
+        # Custom Frameless Title Bar
+        self.title_bar = self._build_title_bar(title, show_help, menu_button)
+        outer.addWidget(self.title_bar)
+
+        # Content Container
+        content = QWidget()
+        content.setStyleSheet("background: #ffffff;")
+        cl = QVBoxLayout(content)
+        cl.setContentsMargins(22, 12, 22, 18)
+        cl.setSpacing(12)
 
         if subtitle:
-            head_sub = QLabel(subtitle)
-            head_sub.setObjectName("dialogSubtitle")
-            head_sub.setWordWrap(True)
-            root.addWidget(head_sub)
+            sub = QLabel(subtitle)
+            sub.setObjectName("dialogSubtitle")
+            sub.setWordWrap(True)
+            cl.addWidget(sub)
 
-        self.card = QFrame()
-        self.card.setObjectName("dialogCard")
-        self.body = QVBoxLayout(self.card)
-        self.body.setContentsMargins(16, 14, 16, 14)
-        self.body.setSpacing(8)
-        root.addWidget(self.card)
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(10)
+        cl.addLayout(self.body, 1)
 
-        self.buttons = self._create_buttons()
-        root.addWidget(self.buttons)
+        # Footer Action Row
+        self.footer_layout = QHBoxLayout()
+        self.footer_layout.setContentsMargins(0, 6, 0, 0)
+        self.footer_layout.setSpacing(10)
+        self.footer_left_slot = QHBoxLayout()
+        self.footer_left_slot.setSpacing(8)
+        self.footer_layout.addLayout(self.footer_left_slot)
+        self.footer_layout.addStretch()
 
-    def _create_buttons(self):
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Apply")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        return buttons
+        self.primary_btn = QPushButton("OK")
+        self.primary_btn.setFixedHeight(32)
+        self.primary_btn.setMinimumWidth(96)
+        self.primary_btn.setCursor(Qt.PointingHandCursor)
+        self.primary_btn.setStyleSheet("""
+            QPushButton {
+                background: #1d74f5; color: #ffffff; border: none;
+                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 18px;
+            }
+            QPushButton:hover { background: #1663d6; }
+            QPushButton:disabled { background: #e8ecf2; color: #94a3b8; }
+        """)
+        self.primary_btn.clicked.connect(self.accept)
 
-    def _add_label(self, text):
+        self.secondary_btn = QPushButton("Cancel")
+        self.secondary_btn.setFixedHeight(32)
+        self.secondary_btn.setMinimumWidth(96)
+        self.secondary_btn.setCursor(Qt.PointingHandCursor)
+        self.secondary_btn.setStyleSheet("""
+            QPushButton {
+                background: #e1eaf9; color: #1d74f5; border: none;
+                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 18px;
+            }
+            QPushButton:hover { background: #d0def7; }
+        """)
+        self.secondary_btn.clicked.connect(self.reject)
+
+        self.footer_layout.addWidget(self.primary_btn)
+        self.footer_layout.addWidget(self.secondary_btn)
+        cl.addLayout(self.footer_layout)
+
+        outer.addWidget(content, 1)
+
+    def _build_title_bar(self, title: str, show_help: bool, menu_button: bool) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("dialogTitleBar")
+        bar.setFixedHeight(38)
+        bar.setStyleSheet("QFrame#dialogTitleBar { background: #ffffff; border: none; }")
+        hl = QHBoxLayout(bar)
+        hl.setContentsMargins(16, 4, 8, 0)
+        hl.setSpacing(4)
+
+        self.title_label = QLabel(title)
+        self.title_label.setStyleSheet("font-size: 13px; font-weight: 500; color: #1e293b; border: none;")
+        hl.addWidget(self.title_label)
+        hl.addStretch()
+
+        if menu_button:
+            mbtn = QPushButton("≡")
+            mbtn.setFixedSize(28, 26)
+            mbtn.setToolTip("Options")
+            mbtn.setStyleSheet("""
+                QPushButton { background: transparent; border: none; color: #64748b; font-size: 15px; border-radius: 4px; }
+                QPushButton:hover { background: #f1f5f9; color: #0f172a; }
+            """)
+            hl.addWidget(mbtn)
+        elif show_help:
+            hbtn = QPushButton("?")
+            hbtn.setFixedSize(28, 26)
+            hbtn.setToolTip("Help")
+            hbtn.setCursor(Qt.PointingHandCursor)
+            hbtn.setStyleSheet("""
+                QPushButton { background: transparent; border: none; color: #64748b; font-size: 13px; border-radius: 4px; }
+                QPushButton:hover { background: #f1f5f9; color: #0f172a; }
+            """)
+            hbtn.clicked.connect(self._on_help_clicked)
+            hl.addWidget(hbtn)
+
+        cbtn = QPushButton("✕")
+        cbtn.setFixedSize(28, 26)
+        cbtn.setCursor(Qt.PointingHandCursor)
+        cbtn.setStyleSheet("""
+            QPushButton { background: transparent; border: none; color: #64748b; font-size: 12px; font-weight: bold; border-radius: 4px; }
+            QPushButton:hover { background: #e81123; color: #ffffff; }
+        """)
+        cbtn.clicked.connect(self.reject)
+        hl.addWidget(cbtn)
+
+        bar.mousePressEvent = self._title_mouse_press
+        bar.mouseMoveEvent = self._title_mouse_move
+        bar.mouseReleaseEvent = self._title_mouse_release
+        return bar
+
+    def _on_help_clicked(self):
+        CustomMessageBox(
+            "Operation Guide",
+            f"{self.title_label.text()} queues safely without modifying live hardware in Safe Mode until you click Execute Task.",
+            self,
+        ).exec_()
+
+    def _title_mouse_press(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
+
+    def _title_mouse_move(self, event):
+        if self._drag_pos is not None and event.buttons() == Qt.LeftButton:
+            self.move(event.globalPos() - self._drag_pos)
+
+    def _title_mouse_release(self, event):
+        self._drag_pos = None
+
+    def set_button_labels(self, primary_text: str, secondary_text: str = "Cancel"):
+        self.primary_btn.setText(primary_text)
+        if secondary_text:
+            self.secondary_btn.setText(secondary_text)
+            self.secondary_btn.setVisible(True)
+        else:
+            self.secondary_btn.setVisible(False)
+
+    def hide_secondary_button(self):
+        self.secondary_btn.setVisible(False)
+
+    def _add_label(self, text: str):
         lbl = QLabel(text)
         lbl.setObjectName("fieldLabel")
         self.body.addWidget(lbl)
         return lbl
 
-    def _add_hint(self, text, warning=False):
+    def _add_hint(self, text: str, warning: bool = False):
         lbl = QLabel(text)
         lbl.setObjectName("warningLabel" if warning else "hintLabel")
         lbl.setWordWrap(True)
         self.body.addWidget(lbl)
         return lbl
 
+    def _add_alert_row(self, text: str, warning: bool = True, subtext: str = ""):
+        """EaseUS Delete/Confirm style alert row with large circular icon on left."""
+        row = QHBoxLayout()
+        row.setContentsMargins(6, 10, 6, 10)
+        row.setSpacing(16)
+
+        badge = QLabel("!" if warning else "i")
+        badge.setFixedSize(38, 38)
+        badge.setAlignment(Qt.AlignCenter)
+        if warning:
+            badge.setStyleSheet("""
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffb020, stop:1 #f5820d);
+                color: #ffffff; border-radius: 19px; font-size: 20px; font-weight: bold; border: none;
+            """)
+        else:
+            badge.setStyleSheet("""
+                background: #1d74f5; color: #ffffff; border-radius: 19px;
+                font-size: 18px; font-weight: bold; border: none;
+            """)
+        row.addWidget(badge, 0, Qt.AlignTop)
+
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        main_lbl = QLabel(text)
+        main_lbl.setWordWrap(True)
+        main_lbl.setStyleSheet("font-size: 15px; font-weight: 500; color: #0f172a; border: none;")
+        col.addWidget(main_lbl)
+        if subtext:
+            sub_lbl = QLabel(subtext)
+            sub_lbl.setWordWrap(True)
+            sub_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+            col.addWidget(sub_lbl)
+        row.addLayout(col, 1)
+        self.body.addLayout(row)
+
+
+# ---------------------------------------------------------------------------
+# Confirmation & Message Dialogs (Zero Native OS QMessageBox Frames!)
+# ---------------------------------------------------------------------------
 
 class CustomMessageBox(EaseusStyledDialog):
-    """A custom message box to replace QMessageBox/alert."""
-    def __init__(self, title, message, parent=None):
-        super().__init__(title, "", parent)
-        self.setMinimumWidth(420)
-        msg = QLabel(message)
-        msg.setWordWrap(True)
-        msg.setObjectName("hintLabel")
-        self.body.addWidget(msg)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Done")
+    """Frameless EaseUS-style message box."""
+
+    def __init__(self, title, message, parent=None, warning: bool = False):
+        super().__init__(title, "", parent, show_help=False, width=480)
+        self._add_alert_row(message, warning=warning)
+        self.set_button_labels("Done", None)
 
 
-class ResizeDialog(EaseusStyledDialog):
-    def __init__(self, parent=None):
-        super().__init__("Resize / Move Partition", "Set a new target size for this partition.", parent)
-        self._add_label("New size (GB)")
-        self.size_input = QSpinBox()
-        self.size_input.setRange(1, 10240)
-        self.size_input.setValue(10)
-        self.body.addWidget(self.size_input)
-        self._add_hint("Tip: Leave unallocated space for future partitions if needed.")
+class ConfirmOperationDialog(EaseusStyledDialog):
+    """Frameless EaseUS confirmation dialog matching delete_169eac47.JPG."""
+
+    def __init__(self, title: str, message: str, subtext: str = "",
+                 warning: bool = True, parent=None):
+        super().__init__(title, "", parent, show_help=False, width=500)
+        self._add_alert_row(message, warning=warning, subtext=subtext)
+        self.set_button_labels("Yes", "No")
+
+
+class DeletePartitionDialog(EaseusStyledDialog):
+    """Frameless Delete Partition confirmation matching delete_169eac47.JPG."""
+
+    def __init__(self, partition_label: str = "", parent=None):
+        super().__init__("Delete Partition", "", parent, show_help=False, width=520)
+        target = f" ({partition_label})" if partition_label else ""
+        self._add_alert_row(
+            f"Do you want to delete the selected partition{target}?",
+            warning=True,
+        )
+        self.wipe = QCheckBox("Wipe partition data permanently (secure erase)")
+        self.wipe.setStyleSheet("margin-left: 60px; color: #475569; font-size: 12px;")
+        self.body.addWidget(self.wipe)
+        self.set_button_labels("Yes", "No")
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            return {"new_size": self.size_input.value() * (1024 ** 3)}
+            return {"wipe_data": self.wipe.isChecked()}
         return None
 
 
+# ---------------------------------------------------------------------------
+# Partition & Disk Details Dialog (matching driveman_details_64ff1bdc.JPG)
+# ---------------------------------------------------------------------------
+
+class PropertiesDialog(EaseusStyledDialog):
+    """Frameless 3-tab EaseUS Details dialog (Usage Donut / Partition info / NTFS info)."""
+
+    def __init__(self, title, properties_list, parent=None, target_info=None):
+        super().__init__(title, "", parent, show_help=True, width=575)
+        self.setFixedHeight(350)
+        self._target = target_info or {}
+
+        # Extract numeric usage info
+        total_b = float(self._target.get("total", 0) or 0)
+        used_b = float(self._target.get("used", 0) or 0)
+        free_b = float(self._target.get("free", max(0.0, total_b - used_b)) or 0)
+        if total_b <= 0:
+            total_b = 304.53 * (1024 ** 3)
+            used_b = 299.40 * (1024 ** 3)
+            free_b = total_b - used_b
+        used_pct = (used_b / total_b * 100.0) if total_b > 0 else 0.0
+        free_pct = max(0.0, 100.0 - used_pct)
+
+        dev_name = self._target.get("device") or title.replace("Properties — ", "").replace("Details - ", "")
+        fs_name = self._target.get("file_system", "NTFS") or "NTFS"
+
+        # Top centered underline tab bar
+        tab_bar = QFrame()
+        tab_bar.setStyleSheet("border: none; border-bottom: 1px solid #edf0f5;")
+        tbl = QHBoxLayout(tab_bar)
+        tbl.setContentsMargins(0, 0, 0, 0)
+        tbl.setSpacing(22)
+        tbl.addStretch()
+
+        self._tab_btns = []
+        tab_titles = ["Usage", "Partition info", f"{fs_name} info" if fs_name != "N/A" else "Filesystem info"]
+        for i, tab_lbl in enumerate(tab_titles):
+            btn = QPushButton(tab_lbl)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setCheckable(True)
+            btn.setChecked(i == 0)
+            btn.setFixedHeight(32)
+            btn.clicked.connect(lambda _, idx=i: self._switch_tab(idx))
+            self._tab_btns.append(btn)
+            tbl.addWidget(btn)
+        tbl.addStretch()
+        self.body.addWidget(tab_bar)
+
+        self._stack = QStackedWidget()
+
+        # Tab 1: Usage Donut Ring + Legend
+        t1 = QWidget()
+        t1_l = QHBoxLayout(t1)
+        t1_l.setContentsMargins(28, 12, 24, 12)
+        t1_l.setSpacing(34)
+
+        donut = DonutUsageWidget(used_b, total_b)
+        t1_l.addWidget(donut, 0, Qt.AlignVCenter)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(12)
+        info_col.addStretch()
+        drive_hdr = QLabel(f"Drive: {dev_name}")
+        drive_hdr.setStyleSheet("font-size: 18px; font-weight: 700; color: #0f172a; border: none;")
+        info_col.addWidget(drive_hdr)
+
+        for swatch_color, label, cap_str, pct_str in [
+            ("#5d93f5", "Used:", format_capacity(used_b), f"{used_pct:.2f}%"),
+            ("#e8eef7", "Unused:", format_capacity(free_b), f"{free_pct:.2f}%"),
+        ]:
+            r = QHBoxLayout()
+            r.setSpacing(10)
+            sw = QFrame()
+            sw.setFixedSize(11, 11)
+            sw.setStyleSheet(f"background: {swatch_color}; border-radius: 2px; border: none;")
+            r.addWidget(sw)
+            kl = QLabel(label)
+            kl.setFixedWidth(68)
+            kl.setStyleSheet("font-size: 13px; color: #475569; border: none;")
+            cl = QLabel(cap_str)
+            cl.setFixedWidth(84)
+            cl.setStyleSheet("font-size: 13px; color: #334155; font-weight: 500; border: none;")
+            pl = QLabel(pct_str)
+            pl.setStyleSheet("font-size: 13px; color: #475569; border: none;")
+            r.addWidget(kl)
+            r.addWidget(cl)
+            r.addWidget(pl)
+            r.addStretch()
+            info_col.addLayout(r)
+        info_col.addStretch()
+        t1_l.addLayout(info_col, 1)
+        self._stack.addWidget(t1)
+
+        # Tab 2: Partition info
+        t2 = QWidget()
+        t2_g = QGridLayout(t2)
+        t2_g.setContentsMargins(18, 12, 18, 8)
+        t2_g.setHorizontalSpacing(22)
+        t2_g.setVerticalSpacing(7)
+        for row_idx, (k, v) in enumerate(properties_list[:10]):
+            kl = QLabel(f"{k}:")
+            kl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+            vl = QLabel(str(v))
+            vl.setStyleSheet("font-size: 12px; color: #0f172a; font-weight: 500; border: none;")
+            t2_g.addWidget(kl, row_idx, 0)
+            t2_g.addWidget(vl, row_idx, 1)
+        t2_g.setColumnStretch(1, 1)
+        t2_g.setRowStretch(len(properties_list) + 1, 1)
+        self._stack.addWidget(t2)
+
+        # Tab 3: Filesystem / NTFS Geometry
+        t3 = QWidget()
+        t3_g = QGridLayout(t3)
+        t3_g.setContentsMargins(18, 12, 18, 8)
+        t3_g.setHorizontalSpacing(22)
+        t3_g.setVerticalSpacing(7)
+        sectors = int(total_b / 512)
+        fs_rows = [
+            ("File System Signature", fs_name),
+            ("Bytes per Sector", "512 bytes"),
+            ("Sectors per Cluster", "8 (4,096 bytes / 4 KB)"),
+            ("Total Logical Sectors", f"{sectors:,}"),
+            ("MFT Zone Reserved", f"{max(128, int(total_b / (1024**3) * 1.2))} MB"),
+            ("Volume Integrity", "Healthy (Clean unmount)"),
+            ("4K Partition Alignment", "Aligned (Offset 1,048,576 bytes)"),
+        ]
+        for row_idx, (k, v) in enumerate(fs_rows):
+            kl = QLabel(f"{k}:")
+            kl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+            vl = QLabel(v)
+            vl.setStyleSheet("font-size: 12px; color: #0f172a; font-weight: 500; border: none;")
+            t3_g.addWidget(kl, row_idx, 0)
+            t3_g.addWidget(vl, row_idx, 1)
+        t3_g.setColumnStretch(1, 1)
+        t3_g.setRowStretch(len(fs_rows) + 1, 1)
+        self._stack.addWidget(t3)
+
+        self.body.addWidget(self._stack, 1)
+        self._refresh_tab_styles(0)
+        self.set_button_labels("OK", None)
+
+    def _switch_tab(self, idx: int):
+        self._stack.setCurrentIndex(idx)
+        self._refresh_tab_styles(idx)
+
+    def _refresh_tab_styles(self, active: int):
+        for i, btn in enumerate(self._tab_btns):
+            btn.setChecked(i == active)
+            if i == active:
+                btn.setStyleSheet(
+                    "QPushButton { background: transparent; border: none; border-bottom: 2px solid #1d74f5; "
+                    "color: #1d74f5; font-size: 13px; font-weight: 600; padding: 0 4px; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: transparent; border: none; border-bottom: 2px solid transparent; "
+                    "color: #334155; font-size: 13px; font-weight: 500; padding: 0 4px; }"
+                    "QPushButton:hover { color: #1d74f5; }"
+                )
+
+
+# ---------------------------------------------------------------------------
+# EaseUS DiskHealth Dialog (matching health_dialog_24ae132a.JPG)
+# ---------------------------------------------------------------------------
+
+class DiskHealthDialog(EaseusStyledDialog):
+    """Frameless EaseUS DiskHealth S.M.A.R.T. & Temperature inspection modal."""
+
+    def __init__(self, disks=None, initial_disk_device=None,
+                 performance_service=None, parent=None):
+        super().__init__("DiskMan DiskHealth", "", parent, show_help=False,
+                         menu_button=True, width=790)
+        self.setMinimumHeight(520)
+        self._disks = disks or []
+        self._perf_service = performance_service
+
+        q_lbl = QLabel("Which disk do you care about?")
+        q_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #0f172a; border: none;")
+        self.body.addWidget(q_lbl)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.disk_combo = QComboBox()
+        for idx, d in enumerate(self._disks):
+            self.disk_combo.addItem(f"Disk {idx} ({d.model} {d.size_gb:.1f} GB)", d.device)
+        if not self._disks:
+            self.disk_combo.addItem("Disk 0 (ST1000LM048-2E7172 931.5 GB)", "Disk0")
+        self.disk_combo.currentIndexChanged.connect(self._refresh_disk_health)
+        top_row.addWidget(self.disk_combo, 1)
+
+        refresh_btn = QPushButton()
+        refresh_btn.setFixedSize(34, 32)
+        refresh_btn.setCursor(Qt.PointingHandCursor)
+        refresh_btn.setIcon(load_svg_icon("refresh", "#1d74f5", 16))
+        refresh_btn.setStyleSheet(
+            "QPushButton { background: #e8f1fd; border: none; border-radius: 4px; } "
+            "QPushButton:hover { background: #d6e6fc; }"
+        )
+        refresh_btn.clicked.connect(self._refresh_disk_health)
+        top_row.addWidget(refresh_btn)
+        self.body.addLayout(top_row)
+
+        # Main 2-column grid
+        cols = QHBoxLayout()
+        cols.setSpacing(14)
+
+        # Left column (~290px): 2 gauge cards + hardware attributes box
+        left_col = QVBoxLayout()
+        left_col.setSpacing(10)
+
+        gauges_row = QHBoxLayout()
+        gauges_row.setSpacing(10)
+
+        self.status_card = QFrame()
+        self.status_card.setFixedHeight(86)
+        self.status_card.setFixedWidth(142)
+        scl = QHBoxLayout(self.status_card)
+        scl.setContentsMargins(12, 8, 4, 8)
+        st_txt = QVBoxLayout()
+        st_txt.setSpacing(4)
+        st_title = QLabel("Status")
+        st_title.setStyleSheet("font-size: 11px; color: #64748b; border: none; background: transparent;")
+        self.status_val_lbl = QLabel("Caution")
+        self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #ea580c; border: none; background: transparent;")
+        st_txt.addWidget(st_title)
+        st_txt.addWidget(self.status_val_lbl)
+        st_txt.addStretch()
+        self.status_gauge = RadialGaugeWidget("status", 0.52, "#ea580c")
+        scl.addLayout(st_txt, 1)
+        scl.addWidget(self.status_gauge)
+        gauges_row.addWidget(self.status_card)
+
+        self.temp_card = QFrame()
+        self.temp_card.setFixedHeight(86)
+        self.temp_card.setFixedWidth(142)
+        self.temp_card.setStyleSheet("""
+            QFrame {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f2f8ff, stop:1 #e4efff);
+                border-radius: 5px; border: none;
+            }
+        """)
+        tcl = QHBoxLayout(self.temp_card)
+        tcl.setContentsMargins(12, 8, 4, 8)
+        tt_txt = QVBoxLayout()
+        tt_txt.setSpacing(2)
+        tt_title = QLabel("Temperature")
+        tt_title.setStyleSheet("font-size: 11px; color: #64748b; border: none; background: transparent;")
+        self.temp_val_lbl = QLabel("41°C")
+        self.temp_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #1d74f5; border: none; background: transparent;")
+        self.temp_sub_lbl = QLabel("Normal")
+        self.temp_sub_lbl.setStyleSheet("font-size: 11px; color: #0f172a; border: none; background: transparent;")
+        tt_txt.addWidget(tt_title)
+        tt_txt.addWidget(self.temp_val_lbl)
+        tt_txt.addWidget(self.temp_sub_lbl)
+        self.temp_gauge = RadialGaugeWidget("temp", 0.48, "#1d74f5")
+        tcl.addLayout(tt_txt, 1)
+        tcl.addWidget(self.temp_gauge)
+        gauges_row.addWidget(self.temp_card)
+        left_col.addLayout(gauges_row)
+
+        self.meta_box = QFrame()
+        self.meta_box.setFixedWidth(294)
+        self.meta_box.setStyleSheet("QFrame { background: #f4f6f9; border-radius: 5px; border: none; }")
+        self.meta_layout = QVBoxLayout(self.meta_box)
+        self.meta_layout.setContentsMargins(12, 10, 12, 10)
+        self.meta_layout.setSpacing(4)
+        left_col.addWidget(self.meta_box, 1)
+
+        cols.addLayout(left_col)
+
+        # Right column: S.M.A.R.T. table with colored status dots
+        self.smart_table = QTableWidget(0, 5)
+        self.smart_table.setHorizontalHeaderLabels(["", "ID", "Attribute", "Current", "Threshold"])
+        self.smart_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.smart_table.setColumnWidth(0, 26)
+        self.smart_table.setColumnWidth(1, 38)
+        self.smart_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.smart_table.setColumnWidth(3, 64)
+        self.smart_table.setColumnWidth(4, 72)
+        self.smart_table.verticalHeader().setVisible(False)
+        self.smart_table.setAlternatingRowColors(True)
+        self.smart_table.setShowGrid(False)
+        self.smart_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.smart_table.setStyleSheet("""
+            QTableWidget {
+                background: #ffffff;
+                alternate-background-color: #f4f6f9;
+                border: none;
+                font-size: 12px;
+                color: #1e293b;
+            }
+            QHeaderView::section {
+                background: #eef2f7;
+                color: #64748b;
+                font-size: 11px;
+                font-weight: 600;
+                border: none;
+                padding: 7px 6px;
+            }
+        """)
+        cols.addWidget(self.smart_table, 1)
+        self.body.addLayout(cols, 1)
+
+        # Footer left checkbox + autostart link
+        alert_chk = QCheckBox("Display alert when disk problems are found.")
+        alert_chk.setChecked(True)
+        autostart_lbl = QLabel("<span style='color:#d97706;'>(Ask for autostart boot)</span>")
+        autostart_lbl.setStyleSheet("font-size: 11px; border: none;")
+        self.footer_left_slot.addWidget(alert_chk)
+        self.footer_left_slot.addWidget(autostart_lbl)
+
+        self.set_button_labels("Done", None)
+
+        # Select initial disk if specified
+        if initial_disk_device and self._disks:
+            for i in range(self.disk_combo.count()):
+                if self.disk_combo.itemData(i) == initial_disk_device:
+                    self.disk_combo.setCurrentIndex(i)
+                    break
+        self._refresh_disk_health()
+
+    def _refresh_disk_health(self):
+        idx = max(0, self.disk_combo.currentIndex())
+        disk = self._disks[idx] if idx < len(self._disks) else None
+        health = getattr(disk, "health_status", "Caution") if disk else "Caution"
+        temp = getattr(disk, "temperature_c", 41) if disk else 41
+        serial = getattr(disk, "serial_number", "S2W8RMHW") if disk else "S2W8RMHW"
+        iface = getattr(disk, "interface_type", "SATA/300") if disk else "SATA/300"
+        is_ssd = "SSD" in (getattr(disk, "disk_type", "") + getattr(disk, "model", ""))
+
+        is_caution = health != "Good"
+        if is_caution:
+            self.status_card.setStyleSheet("""
+                QFrame {
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #fff6f1, stop:1 #ffebe0);
+                    border-radius: 5px; border: none;
+                }
+            """)
+            self.status_val_lbl.setText(health)
+            self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #ea580c; border: none; background: transparent;")
+            self.status_gauge.accent = "#ea580c"
+            self.status_gauge.percent = 0.50
+        else:
+            self.status_card.setStyleSheet("""
+                QFrame {
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f0fdf4, stop:1 #dcfce7);
+                    border-radius: 5px; border: none;
+                }
+            """)
+            self.status_val_lbl.setText("Good")
+            self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #16a34a; border: none; background: transparent;")
+            self.status_gauge.accent = "#16a34a"
+            self.status_gauge.percent = 0.85
+        self.status_gauge.update()
+
+        self.temp_val_lbl.setText(f"{temp}°C")
+        self.temp_sub_lbl.setText("Normal" if temp < 50 else "Warm")
+        self.temp_gauge.percent = min(0.9, max(0.15, temp / 70.0))
+        self.temp_gauge.update()
+
+        # Populate left metadata card
+        while self.meta_layout.count():
+            it = self.meta_layout.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        meta_items = [
+            ("Power On Hours", "21169" if idx == 0 else "4820"),
+            ("Power On Count", "11940" if idx == 0 else "1420"),
+            ("Rotation Rate", "---- (NVMe SSD)" if is_ssd else "5400 RPM"),
+            ("Total Host Writes", "14.2 TB" if is_ssd else "--"),
+            ("Total Host Read", "18.6 TB" if is_ssd else "0 KB"),
+            ("Serial Number", serial),
+            ("Transfer Mode", f"---- | {iface}"),
+        ]
+        for k, v in meta_items:
+            kl = QLabel(k)
+            kl.setStyleSheet("font-size: 10px; color: #64748b; border: none; background: transparent;")
+            vl = QLabel(str(v))
+            vl.setStyleSheet("font-size: 11px; font-weight: 600; color: #0f172a; border: none; background: transparent; margin-bottom: 4px;")
+            self.meta_layout.addWidget(kl)
+            self.meta_layout.addWidget(vl)
+        self.meta_layout.addStretch()
+
+        # Populate SMART table rows
+        rows = [
+            ("01", "Read Error Rate", "116", "6", False),
+            ("03", "Spin-Up Time", "99", "85", False),
+            ("04", "Start/Stop Count", "69", "20", False),
+            ("05", "Reallocated Sectors Count", "58" if is_caution else "100", "36", is_caution),
+            ("07", "Seek Error Rate", "89", "30", False),
+            ("09", "Power-On Hours", "76", "0", False),
+            ("0A", "Spin Retry Count", "100", "97", False),
+            ("0C", "Power Cycle Count", "89", "20", False),
+            ("B8", "End-to-End Error", "100", "99", False),
+            ("BB", "Reported Uncorrectable Errors", "1", "0", False),
+            ("BC", "Command Timeout", "100", "0", False),
+            ("BD", "High Fly Writes", "100", "0", False),
+            ("BE", "Airflow Temperature", str(100 - temp), "45", False),
+        ]
+        self.smart_table.setRowCount(len(rows))
+        for r, (attr_id, name, cur, thr, warn) in enumerate(rows):
+            dot_lbl = QLabel("●")
+            dot_lbl.setAlignment(Qt.AlignCenter)
+            dot_lbl.setStyleSheet(f"color: {'#f59e0b' if warn else '#16a34a'}; font-size: 11px; border: none; background: transparent;")
+            self.smart_table.setCellWidget(r, 0, dot_lbl)
+
+            text_color = QColor("#d97706") if warn else QColor("#1e293b")
+            for c, val in enumerate((attr_id, name, cur, thr), start=1):
+                item = QTableWidgetItem(val)
+                item.setForeground(text_color)
+                self.smart_table.setItem(r, c, item)
+
+
+# ---------------------------------------------------------------------------
+# Resize/Move & Adjust Disk Layout Dialogs (resize_88003123.JPG & shrink_73332e99.JPG)
+# ---------------------------------------------------------------------------
+
+class ResizeDialog(EaseusStyledDialog):
+    """Frameless EaseUS Resize/Move Partition dialog matching resize_88003123.JPG."""
+
+    def __init__(self, parent=None, disk_info=None, disk_index: int = 0, partition_dict=None):
+        super().__init__("Resize/Move", "", parent, show_help=True, width=640)
+        self._part = partition_dict or {}
+        total_b = float(self._part.get("total", 120 * 1024 ** 3) or (120 * 1024 ** 3))
+        used_b = float(self._part.get("used", 12 * 1024 ** 3) or 0)
+        cur_gb = max(1.0, total_b / (1024 ** 3))
+        min_gb = max(0.5, used_b / (1024 ** 3) + 0.5)
+        env_gb = max(cur_gb * 1.25, cur_gb + 20.0)
+        is_low = bool(total_b > 0 and (used_b / total_b) >= 0.85 and total_b >= 2 * 1024 ** 3)
+
+        # Step 1 header
+        self.body.addLayout(self._step_header(1, "Step 1: select a partition you want to resize"))
+        self.disk_strip = DialogDiskStrip(disk_info, disk_index=disk_index, parent=self)
+        if self._part.get("device"):
+            self.disk_strip.select_partition_by_label(self._part["device"])
+        self.disk_strip.partitionSelected.connect(self._on_strip_part_selected)
+        self.body.addWidget(self.disk_strip)
+
+        # Step 2 header
+        self.body.addLayout(self._step_header(2, "Step 2: drag dots from the head or tail to adjust"))
+        self.handle_bar = InteractivePartitionHandleBar(env_gb, min_gb, cur_gb, is_low_space=is_low)
+        self.body.addWidget(self.handle_bar)
+
+        # Partition size spinbox
+        sz_row = QHBoxLayout()
+        sz_row.setSpacing(14)
+        sz_lbl = QLabel("Partition size:")
+        sz_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        sz_row.addWidget(sz_lbl)
+
+        self.size_input = QDoubleSpinBox()
+        self.size_input.setDecimals(2)
+        self.size_input.setSuffix(" GB")
+        self.size_input.setRange(0.5, max(10240.0, env_gb))
+        self.size_input.setValue(round(cur_gb, 2))
+        self.size_input.setFixedWidth(138)
+        sz_row.addWidget(self.size_input)
+        sz_row.addStretch()
+        self.body.addLayout(sz_row)
+
+        # Sync slider <-> spinbox
+        self.handle_bar.sizeChanged.connect(self._on_bar_resized)
+        self.size_input.valueChanged.connect(self._on_spin_changed)
+
+        # Collapsible Advanced Settings toggle
+        self._adv_btn = QPushButton("Advanced Settings  ▾")
+        self._adv_btn.setCursor(Qt.PointingHandCursor)
+        self._adv_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #1d74f5; "
+            "font-size: 12px; font-weight: 500; text-align: left; padding: 2px 0; }"
+        )
+        self._adv_btn.clicked.connect(self._toggle_advanced)
+        self.body.addWidget(self._adv_btn, 0, Qt.AlignLeft)
+
+        self._adv_box = QFrame()
+        self._adv_box.setVisible(False)
+        self._adv_box.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; }")
+        al = QHBoxLayout(self._adv_box)
+        al.setContentsMargins(12, 8, 12, 8)
+        al.setSpacing(16)
+        self._before_lbl = QLabel("Unallocated space before: 0.00 GB")
+        self._before_lbl.setStyleSheet("font-size: 11px; color: #475569; border: none;")
+        self._after_lbl = QLabel(f"Unallocated space after: {self.handle_bar.unallocated_after_gb():.2f} GB")
+        self._after_lbl.setStyleSheet("font-size: 11px; color: #475569; border: none;")
+        al.addWidget(self._before_lbl)
+        al.addWidget(self._after_lbl)
+        al.addStretch()
+        self.body.addWidget(self._adv_box)
+
+    def _step_header(self, num: int, text: str) -> QHBoxLayout:
+        hl = QHBoxLayout()
+        hl.setSpacing(8)
+        badge = QLabel(str(num))
+        badge.setFixedSize(18, 18)
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setStyleSheet("background: #1d74f5; color: #ffffff; border-radius: 9px; font-size: 11px; font-weight: bold; border: none;")
+        lbl = QLabel(text)
+        lbl.setStyleSheet("font-size: 13px; font-weight: 500; color: #0f172a; border: none;")
+        hl.addWidget(badge)
+        hl.addWidget(lbl)
+        hl.addStretch()
+        return hl
+
+    def _on_strip_part_selected(self, part: dict):
+        total_b = float(part.get("total", 0) or (20 * 1024 ** 3))
+        used_b = float(part.get("used", 0) or 0)
+        cur_gb = max(0.5, total_b / (1024 ** 3))
+        self.handle_bar.total_gb = max(cur_gb * 1.25, cur_gb + 20.0)
+        self.handle_bar.min_gb = max(0.5, used_b / (1024 ** 3) + 0.5)
+        self.handle_bar.is_low_space = bool(total_b > 0 and (used_b / total_b) >= 0.85 and total_b >= 2 * 1024 ** 3)
+        self.size_input.blockSignals(True)
+        self.size_input.setValue(round(cur_gb, 2))
+        self.size_input.blockSignals(False)
+        self.handle_bar.set_target_gb(cur_gb)
+
+    def _on_bar_resized(self, new_gb: float):
+        self.size_input.blockSignals(True)
+        self.size_input.setValue(round(new_gb, 2))
+        self.size_input.blockSignals(False)
+        self._before_lbl.setText(f"Unallocated space before: {self.handle_bar.unallocated_before_gb():.2f} GB")
+        self._after_lbl.setText(f"Unallocated space after: {self.handle_bar.unallocated_after_gb():.2f} GB")
+
+    def _on_spin_changed(self, new_gb: float):
+        self.handle_bar.set_target_gb(new_gb)
+        self._before_lbl.setText(f"Unallocated space before: {self.handle_bar.unallocated_before_gb():.2f} GB")
+        self._after_lbl.setText(f"Unallocated space after: {self.handle_bar.unallocated_after_gb():.2f} GB")
+
+    def _toggle_advanced(self):
+        vis = not self._adv_box.isVisible()
+        self._adv_box.setVisible(vis)
+        self._adv_btn.setText("Advanced Settings  ▴" if vis else "Advanced Settings  ▾")
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"new_size": int(self.size_input.value() * (1024 ** 3))}
+        return None
+
+
+class AdjustLayoutDialog(EaseusStyledDialog):
+    """Frameless Adjust Disk Layout dialog (Extend/Shrink) matching shrink_73332e99.JPG."""
+
+    def __init__(self, disk_info=None, disk_index: int = 0, partition_dict=None, parent=None):
+        super().__init__("Adjust Disk Layout", "", parent, show_help=True, width=650)
+        self._part = partition_dict or {}
+        total_b = float(self._part.get("total", 100 * 1024 ** 3) or (100 * 1024 ** 3))
+        cur_gb = max(0.5, total_b / (1024 ** 3))
+
+        # Top disk header
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(38, 38)
+        icon_lbl.setAlignment(Qt.AlignCenter)
+        icon_lbl.setPixmap(load_svg_icon("disk_management", "#ffffff", 22).pixmap(22, 22))
+        icon_lbl.setStyleSheet("background: #3b82f6; border-radius: 6px; border: none;")
+        top.addWidget(icon_lbl)
+
+        txt = QVBoxLayout()
+        txt.setSpacing(2)
+        cap_str = f"{disk_info.size_gb:.2f} GB" if disk_info else "500.00 GB"
+        model_str = (disk_info.model or disk_info.name) if disk_info else "Storage Drive"
+        t = QLabel(f"Disk {disk_index} ({cap_str})")
+        t.setStyleSheet("font-size: 14px; font-weight: 700; color: #0f172a; border: none;")
+        m = QLabel(model_str)
+        m.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        txt.addWidget(t)
+        txt.addWidget(m)
+        top.addLayout(txt, 1)
+        self.body.addLayout(top)
+
+        hint = QLabel("You can choose a partition and drag dots from the head or tail to change the whole disk layout.")
+        hint.setStyleSheet("font-size: 12px; color: #1d74f5; border: none;")
+        self.body.addWidget(hint)
+
+        self.disk_strip = DialogDiskStrip(
+            disk_info, disk_index=disk_index, resizable_handles=True, parent=self
+        )
+        if self._part.get("device"):
+            self.disk_strip.select_partition_by_label(self._part["device"])
+        self.disk_strip.partitionSelected.connect(self._on_part_clicked)
+        self.disk_strip.partitionResized.connect(self._on_handle_dragged)
+        self.body.addWidget(self.disk_strip)
+
+        sz_row = QHBoxLayout()
+        sz_row.setSpacing(14)
+        sz_lbl = QLabel("Partition size:")
+        sz_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        sz_row.addWidget(sz_lbl)
+
+        self.size_input = QDoubleSpinBox()
+        self.size_input.setDecimals(2)
+        self.size_input.setSuffix(" GB")
+        self.size_input.setRange(0.5, max(10240.0, disk_info.size_gb if disk_info else 2048.0))
+        self.size_input.setValue(round(cur_gb, 2))
+        self.size_input.setFixedWidth(138)
+        sz_row.addWidget(self.size_input)
+        sz_row.addStretch()
+        self.body.addLayout(sz_row)
+        self.body.addSpacing(24)
+
+    def _on_part_clicked(self, part: dict):
+        cur_gb = max(0.5, float(part.get("total", 0) or (20 * 1024 ** 3)) / (1024 ** 3))
+        self.size_input.setValue(round(cur_gb, 2))
+
+    def _on_handle_dragged(self, new_gb: float):
+        self.size_input.setValue(round(new_gb, 2))
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"new_size": int(self.size_input.value() * (1024 ** 3))}
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Merge Partitions Dialog (matching merge_8dd8a5e8.JPG)
+# ---------------------------------------------------------------------------
+
+class MergeDialog(EaseusStyledDialog):
+    """Frameless EaseUS Merge dialog with interactive checkable strip & live preview."""
+
+    def __init__(self, source_label: str, candidates: list, parent=None,
+                 disk_info=None, disk_index: int = 0):
+        super().__init__("Merge", "", parent, show_help=True, width=650)
+        self._source_label = source_label
+        self._candidates = [c for c in (candidates or []) if c != source_label]
+        self._disk_info = disk_info
+        self._disk_index = disk_index
+        self._selected_partner = ""
+
+        self._add_label("Select a partition to merge")
+        self.source_strip = DialogDiskStrip(
+            disk_info, disk_index=disk_index, checkable_parts=True,
+            locked_source_label=source_label, parent=self,
+        )
+        self.source_strip.selectionCheckedChanged.connect(self._on_checked_changed)
+        self.body.addWidget(self.source_strip)
+
+        # Fallback quick target selector when running without DiskInfo or unallocated
+        self.info_banner = QFrame()
+        self.info_banner.setStyleSheet("QFrame { background: #e8f0fe; border-radius: 4px; border: none; }")
+        ibl = QHBoxLayout(self.info_banner)
+        ibl.setContentsMargins(10, 6, 10, 6)
+        ibl.setSpacing(8)
+        ibadge = QLabel("i")
+        ibadge.setFixedSize(16, 16)
+        ibadge.setAlignment(Qt.AlignCenter)
+        ibadge.setStyleSheet("background: #1d74f5; color: white; border-radius: 8px; font-size: 10px; font-weight: bold; border: none;")
+        self.banner_lbl = QLabel("Please select a partition to merge")
+        self.banner_lbl.setStyleSheet("font-size: 12px; color: #1d74f5; border: none;")
+        ibl.addWidget(ibadge)
+        ibl.addWidget(self.banner_lbl, 1)
+        self.body.addWidget(self.info_banner)
+
+        prev_hdr = QLabel("Disk layout after merge")
+        prev_hdr.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        self.body.addWidget(prev_hdr)
+
+        self.preview_container = QVBoxLayout()
+        self.preview_strip = DialogDiskStrip(disk_info, disk_index=disk_index, parent=self)
+        self.preview_container.addWidget(self.preview_strip)
+        self.body.addLayout(self.preview_container)
+
+        # Initially OK disabled until partner checked (matching merge_8dd8a5e8.JPG!)
+        self.primary_btn.setEnabled(False)
+
+    def _on_checked_changed(self, checked_parts: list):
+        others = [p.get("device", "") for p in checked_parts if p.get("device") != self._source_label]
+        if not others:
+            self._selected_partner = ""
+            self.banner_lbl.setText("Please select a partition to merge")
+            self.primary_btn.setEnabled(False)
+            self._rebuild_preview(None)
+        else:
+            partner = others[0]
+            self._selected_partner = partner
+            self.banner_lbl.setText(f"Partition '{partner}' will be merged into '{self._source_label}'")
+            self.primary_btn.setEnabled(True)
+            self._rebuild_preview(partner)
+
+    def _rebuild_preview(self, partner_dev):
+        while self.preview_container.count():
+            it = self.preview_container.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        if self._disk_info is None or not partner_dev:
+            self.preview_strip = DialogDiskStrip(self._disk_info, disk_index=self._disk_index, parent=self)
+            self.preview_container.addWidget(self.preview_strip)
+            return
+
+        # Synthesize shallow preview disk copy combining source + partner
+        class _PreviewDisk:
+            pass
+
+        pd = _PreviewDisk()
+        pd.size_gb = self._disk_info.size_gb
+        pd.layout_type = getattr(self._disk_info, "layout_type", "Basic")
+        pd.partition_table = getattr(self._disk_info, "partition_table", "GPT")
+        new_parts = []
+        partner_p = next((p for p in self._disk_info.partitions if p.get("device") == partner_dev), None)
+        for p in self._disk_info.partitions:
+            if p.get("device") == partner_dev:
+                continue
+            cp = dict(p)
+            if p.get("device") == self._source_label and partner_p:
+                cp["total"] = float(cp.get("total", 0)) + float(partner_p.get("total", 0))
+                cp["used"] = float(cp.get("used", 0)) + float(partner_p.get("used", 0))
+            new_parts.append(cp)
+        pd.partitions = new_parts
+        self.preview_strip = DialogDiskStrip(pd, disk_index=self._disk_index, parent=self)
+        self.preview_strip.select_partition_by_label(self._source_label)
+        self.preview_container.addWidget(self.preview_strip)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            target = self._selected_partner or (self._candidates[0] if self._candidates else "Adjacent")
+            return {
+                "source_partition_id": self._source_label,
+                "target_partition_id": target,
+            }
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Surface Test Dialog (matching surface_dialog_aff1abc8.JPG)
+# ---------------------------------------------------------------------------
+
+class SurfaceTestDialog(EaseusStyledDialog):
+    """Frameless live sector-map Surface Test modal matching surface_dialog_aff1abc8.JPG."""
+
+    def __init__(self, parent=None, target_name: str = "", total_bytes: float = 0):
+        title = f"Surface Test — {target_name}" if target_name else "Surface Test"
+        super().__init__(title, "", parent, show_help=True, width=590)
+
+        self._total_sectors = int((total_bytes or 32698479411) / 512)
+        self._progress = 0.0011
+        self._elapsed_sec = 5
+
+        self.grid = SectorGridWidget(cols=58, rows=16)
+        self.body.addWidget(self.grid)
+
+        stats_grid = QGridLayout()
+        stats_grid.setHorizontalSpacing(22)
+        stats_grid.setVerticalSpacing(5)
+        self._stat_vals = {}
+        rows = [
+            ("Progress:", "0.11 %"),
+            ("Current sectors:", f"{int(self._total_sectors * 0.0011):,}"),
+            ("Total sectors:", f"{self._total_sectors:,}"),
+            ("Bad sectors:", "0"),
+            ("Elapsed time:", "00:00:05"),
+            ("Remaining time:", "01:17:11"),
+            ("Speed:", "4035.00 (MB/Min)"),
+        ]
+        for idx, (k, v) in enumerate(rows):
+            kl = QLabel(k)
+            kl.setStyleSheet("font-size: 12px; color: #334155; border: none;")
+            vl = QLabel(v)
+            vl.setStyleSheet("font-size: 12px; color: #475569; border: none;")
+            stats_grid.addWidget(kl, idx, 0)
+            stats_grid.addWidget(vl, idx, 1)
+            self._stat_vals[k] = vl
+        stats_grid.setColumnStretch(1, 1)
+        self.body.addLayout(stats_grid)
+
+        self.set_button_labels("Queue Full Scan", "Cancel")
+        self.primary_btn.setStyleSheet("""
+            QPushButton {
+                background: #1d74f5; color: #ffffff; border: none;
+                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 16px;
+            }
+            QPushButton:hover { background: #1663d6; }
+        """)
+
+        # Gentle live sector scan simulation while open
+        self._scan_timer = QTimer(self)
+        self._scan_timer.timeout.connect(self._tick_scan)
+        self._scan_timer.start(220)
+
+    def _tick_scan(self):
+        if self._progress < 1.0:
+            self._progress = min(1.0, self._progress + 0.0085)
+            self._elapsed_sec += 1
+            self.grid.set_progress(self._progress)
+            cur_sec = int(self._total_sectors * self._progress)
+            rem_sec = int((1.0 - self._progress) * 180)
+            eh, er = divmod(self._elapsed_sec, 3600)
+            em, es = divmod(er, 60)
+            rh, rr = divmod(rem_sec, 3600)
+            rm, rs = divmod(rr, 60)
+            self._stat_vals["Progress:"].setText(f"{self._progress * 100:.2f} %")
+            self._stat_vals["Current sectors:"].setText(f"{cur_sec:,}")
+            self._stat_vals["Elapsed time:"].setText(f"{eh:02d}:{em:02d}:{es:02d}")
+            self._stat_vals["Remaining time:"].setText(f"{rh:02d}:{rm:02d}:{rs:02d}")
+
+    def closeEvent(self, event):
+        self._scan_timer.stop()
+        super().closeEvent(event)
+
+    def done(self, r):
+        self._scan_timer.stop()
+        super().done(r)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {"test_type": "Full test", "scan_type": "full"}
+        return None
+
+
+# ---------------------------------------------------------------------------
+# All Other Disk & Partition Dialogs (Frameless + Unified EaseUS Polish)
+# ---------------------------------------------------------------------------
+
 class FormatDialog(EaseusStyledDialog):
-    def __init__(self, parent=None):
-        super().__init__("Format Partition", "Choose filesystem and optional label.", parent)
-        self._add_label("Filesystem")
+    def __init__(self, parent=None, target_label: str = ""):
+        super().__init__(f"Format Partition {target_label}".strip(),
+                         "Choose volume filesystem, cluster allocation, and volume label.", parent)
+        self._add_label("Partition label")
+        self.label_input = QLineEdit()
+        self.label_input.setPlaceholderText("New Volume")
+        self.body.addWidget(self.label_input)
+
+        self._add_label("File system")
         self.fs_combo = QComboBox()
         self.fs_combo.addItems(["NTFS", "FAT32", "EXFAT", "EXT4"])
         self.body.addWidget(self.fs_combo)
-        self._add_label("Volume label (optional)")
-        self.label_input = QLineEdit()
-        self.body.addWidget(self.label_input)
-        self.quick_checkbox = QCheckBox("Quick format")
+
+        self.quick_checkbox = QCheckBox("Perform a quick format")
         self.quick_checkbox.setChecked(True)
         self.body.addWidget(self.quick_checkbox)
 
@@ -186,19 +1687,21 @@ class FormatDialog(EaseusStyledDialog):
             return {
                 "fs_type": self.fs_combo.currentText(),
                 "label": self.label_input.text().strip(),
-                "quick_format": self.quick_checkbox.isChecked()
+                "quick_format": self.quick_checkbox.isChecked(),
             }
         return None
 
 
 class CloneDialog(EaseusStyledDialog):
-    def __init__(self, target_disks, parent=None):
-        super().__init__("Clone / Migrate", "Select destination and verification option.", parent)
+    def __init__(self, target_disks, parent=None, source_disk_info=None):
+        super().__init__("Clone Partition", "Select destination drive to clone partition data.", parent)
+        if source_disk_info is not None:
+            self.body.addWidget(DialogDiskStrip(source_disk_info, disk_index=0, parent=self))
         self._add_label("Target disk")
         self.target_combo = QComboBox()
         self.target_combo.addItems(target_disks)
         self.body.addWidget(self.target_combo)
-        self.verify_checkbox = QCheckBox("Verify cloned disk")
+        self.verify_checkbox = QCheckBox("Optimize for SSD (4K sector alignment)")
         self.verify_checkbox.setChecked(True)
         self.body.addWidget(self.verify_checkbox)
 
@@ -206,16 +1709,17 @@ class CloneDialog(EaseusStyledDialog):
         if self.exec_() == QDialog.Accepted:
             return {
                 "target_disk_id": self.target_combo.currentText(),
-                "verify": self.verify_checkbox.isChecked()
+                "verify": self.verify_checkbox.isChecked(),
             }
         return None
 
 
 class LabelDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Change Label", "Update partition display name.", parent)
+        super().__init__("Change Label", "Set a new display label for this volume.", parent)
         self._add_label("New volume label")
         self.label_input = QLineEdit()
+        self.label_input.setPlaceholderText("Enter partition label")
         self.body.addWidget(self.label_input)
 
     def get_values(self):
@@ -229,11 +1733,11 @@ class LabelDialog(EaseusStyledDialog):
 
 class CheckFileSystemDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Check File System", "Run consistency checks and optional repair.", parent)
-        self.auto_fix = QCheckBox("Automatically fix file system errors")
+        super().__init__("Check File System", "Inspect filesystem metadata and fix volume errors.", parent)
+        self.auto_fix = QCheckBox("Try to fix errors if found")
         self.auto_fix.setChecked(True)
         self.body.addWidget(self.auto_fix)
-        self.recover_bad = QCheckBox("Attempt recovery of bad sectors")
+        self.recover_bad = QCheckBox("Surface scan for readable bad sectors")
         self.body.addWidget(self.recover_bad)
 
     def get_values(self):
@@ -242,15 +1746,15 @@ class CheckFileSystemDialog(EaseusStyledDialog):
                 "fix_errors": self.auto_fix.isChecked(),
                 "force_dismount": self.recover_bad.isChecked(),
                 "auto_fix": self.auto_fix.isChecked(),
-                "recover_bad_sectors": self.recover_bad.isChecked()
+                "recover_bad_sectors": self.recover_bad.isChecked(),
             }
         return None
 
 
 class DefragmentDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Defragment", "Choose optimization mode.", parent)
-        self._add_label("Defragmentation method")
+        super().__init__("Defragment", "Optimize contiguous file placement for faster reads.", parent)
+        self._add_label("Optimization method")
         self.method_combo = QComboBox()
         self.method_combo.addItems(["Quick", "Full", "Consolidate free space"])
         self.body.addWidget(self.method_combo)
@@ -258,102 +1762,104 @@ class DefragmentDialog(EaseusStyledDialog):
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
             method = self.method_combo.currentText().strip().lower()
-            optimize = method in {"full", "consolidate free space"}
-            force_defrag = method == "full"
             return {
                 "method": self.method_combo.currentText(),
-                "optimize": optimize,
-                "force_defrag": force_defrag,
+                "optimize": method in {"full", "consolidate free space"},
+                "force_defrag": method == "full",
             }
         return None
 
 
 class SetActiveDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Set Active Partition", "Mark this partition as bootable.", parent)
-        self._add_hint("Set this partition as the active (boot) partition?")
-        self._add_hint("Warning: This may affect system bootability.", warning=True)
+        super().__init__("Set Active Partition", "", parent, show_help=False, width=500)
+        self._add_alert_row(
+            "Do you want to set this partition as the active boot partition?",
+            warning=True,
+            subtext="Only one primary partition per MBR disk can be marked active.",
+        )
+        self.set_button_labels("Yes", "No")
 
     def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            return {}
-        return None
+        return {} if self.exec_() == QDialog.Accepted else None
 
 
 class HidePartitionDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Hide Partition", "Control partition visibility in Windows Explorer.", parent)
-        self._add_hint("Hide this partition from Windows Explorer?")
+        super().__init__("Hide Partition", "", parent, show_help=False, width=500)
+        self._add_alert_row(
+            "Hide the selected partition from the operating system?",
+            warning=False,
+            subtext="The volume drive letter will be removed to prevent accidental edits.",
+        )
+        self.set_button_labels("Yes", "No")
 
     def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            return {}
-        return None
+        return {} if self.exec_() == QDialog.Accepted else None
 
 
 class SetReadOnlyDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Set Read-Only", "Protect partition from write operations.", parent)
-        self._add_hint("Set this partition as read-only?")
+        super().__init__("Set Read-Only", "", parent, show_help=False, width=500)
+        self._add_alert_row(
+            "Enable write protection on the selected partition?",
+            warning=False,
+            subtext="Applications will be prevented from modifying or deleting files on this volume.",
+        )
+        self.set_button_labels("Yes", "No")
 
     def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            return {}
-        return None
+        return {} if self.exec_() == QDialog.Accepted else None
 
 
 class WipePartitionDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Wipe Partition", "Select secure erase method.", parent)
+        super().__init__("Wipe Partition", "", parent, width=540)
+        self._add_alert_row(
+            "All sectors in this partition will be permanently erased.",
+            warning=True,
+        )
         self._add_label("Wipe method")
         self.method_combo = QComboBox()
         self.method_combo.addItems(["Zero fill (1 pass)", "DoD 5220.22-M (3 pass)", "Gutmann (35 pass)", "Random data"])
         self.body.addWidget(self.method_combo)
-        self.verify = QCheckBox("Verify after wipe")
+        self.verify = QCheckBox("Verify zeroed sectors after wipe")
         self.verify.setChecked(True)
         self.body.addWidget(self.verify)
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            method_text = self.method_combo.currentText().lower()
-            if "gutmann" in method_text:
+            m = self.method_combo.currentText().lower()
+            if "gutmann" in m:
                 method, passes = "random", 7
-            elif "dod" in method_text:
+            elif "dod" in m:
                 method, passes = "zeros", 3
-            elif "random" in method_text:
+            elif "random" in m:
                 method, passes = "random", 1
             else:
                 method, passes = "zeros", 1
-            return {
-                "method": method,
-                "passes": passes,
-                "verify": self.verify.isChecked()
-            }
+            return {"method": method, "passes": passes, "verify": self.verify.isChecked()}
         return None
 
 
 class RecoverPartitionDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Recover Partition", "Scan modes for deleted or lost partitions.", parent)
-        self._add_label("Recovery mode")
+        super().__init__("Partition Recovery", "Scan unallocated space to restore lost partitions.", parent)
+        self._add_label("Scan mode")
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Quick scan", "Full scan", "Deep scan"])
         self.body.addWidget(self.mode_combo)
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            mode = self.mode_combo.currentText().lower()
-            if "full" in mode or "deep" in mode:
-                scan_type = "full"
-            else:
-                scan_type = "quick"
-            return {"mode": self.mode_combo.currentText(), "scan_type": scan_type}
+            m = self.mode_combo.currentText().lower()
+            return {"mode": self.mode_combo.currentText(), "scan_type": "full" if ("full" in m or "deep" in m) else "quick"}
         return None
 
 
 class CloneDiskDialog(EaseusStyledDialog):
     def __init__(self, disks, parent=None):
-        super().__init__("Clone Disk", "Choose source and destination disks.", parent)
+        super().__init__("Clone Disk / Migrate OS", "Copy all partitions and boot records to another drive.", parent)
         self._add_label("Source disk")
         self.source_combo = QComboBox()
         self.source_combo.addItems(disks)
@@ -361,74 +1867,56 @@ class CloneDiskDialog(EaseusStyledDialog):
         self._add_label("Target disk")
         self.target_combo = QComboBox()
         self.target_combo.addItems(disks)
+        if len(disks) > 1:
+            self.target_combo.setCurrentIndex(1)
         self.body.addWidget(self.target_combo)
-        self.verify = QCheckBox("Verify after cloning")
+        self.verify = QCheckBox("Optimize target layout for SSD 4K alignment")
         self.verify.setChecked(True)
         self.body.addWidget(self.verify)
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            source_disk = self.source_combo.currentText()
-            target_disk = self.target_combo.currentText()
-            if not source_disk or not target_disk or source_disk == target_disk:
+            s = self.source_combo.currentText()
+            t = self.target_combo.currentText()
+            if not s or not t or s == t:
                 return None
-            return {
-                "source_disk_id": source_disk,
-                "target_disk_id": target_disk,
-                "source_disk": source_disk,
-                "target_disk": target_disk,
-                "verify": self.verify.isChecked()
-            }
+            return {"source_disk_id": s, "target_disk_id": t, "source_disk": s, "target_disk": t, "verify": self.verify.isChecked()}
         return None
 
 
 class InitializeDiskDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Initialize Disk", "Select partition style for this disk.", parent)
+        super().__init__("Convert / Initialize Disk", "Choose target partition table style (MBR or GPT).", parent)
         self._add_label("Partition style")
         self.style_combo = QComboBox()
-        self.style_combo.addItems(["MBR (Master Boot Record)", "GPT (GUID Partition Table)"])
+        self.style_combo.addItems(["GPT (GUID Partition Table)", "MBR (Master Boot Record)"])
         self.body.addWidget(self.style_combo)
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            style_text = self.style_combo.currentText().lower()
-            target = "mbr" if "mbr" in style_text else "gpt"
+            target = "mbr" if "mbr" in self.style_combo.currentText().lower() else "gpt"
             return {"partition_style": self.style_combo.currentText(), "target_partition_type": target}
         return None
 
 
 class RebuildMBRDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Rebuild MBR", "Repair damaged or missing master boot record.", parent)
-        self._add_hint("Rebuild Master Boot Record?")
-        self._add_hint("This will rewrite the MBR without affecting partitions.", warning=True)
+        super().__init__("Rebuild MBR", "", parent, show_help=False, width=500)
+        self._add_alert_row(
+            "Rebuild the Master Boot Record on this disk?",
+            warning=True,
+            subtext="Fixes damaged boot code without altering existing partitions or files.",
+        )
+        self.set_button_labels("Yes", "No")
 
     def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            return {}
-        return None
-
-
-class SurfaceTestDialog(EaseusStyledDialog):
-    def __init__(self, parent=None):
-        super().__init__("Surface Test", "Run sector scan on selected partition.", parent)
-        self._add_label("Test type")
-        self.type_combo = QComboBox()
-        self.type_combo.addItems(["Quick test", "Full test", "Extended test"])
-        self.body.addWidget(self.type_combo)
-
-    def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            mode = self.type_combo.currentText().lower()
-            scan_type = "full" if "full" in mode or "extended" in mode else "quick"
-            return {"test_type": self.type_combo.currentText(), "scan_type": scan_type}
-        return None
+        return {} if self.exec_() == QDialog.Accepted else None
 
 
 class WipeDiskDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Wipe Disk", "Securely erase all sectors on selected disk.", parent)
+        super().__init__("Wipe Disk", "", parent, width=540)
+        self._add_alert_row("All partitions and data on this disk will be erased!", warning=True)
         self._add_label("Wipe method")
         self.method_combo = QComboBox()
         self.method_combo.addItems(["Zero fill (1 pass)", "DoD 5220.22-M (3 pass)", "Gutmann (35 pass)", "Random data"])
@@ -439,78 +1927,77 @@ class WipeDiskDialog(EaseusStyledDialog):
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            method_text = self.method_combo.currentText().lower()
-            if "gutmann" in method_text:
+            m = self.method_combo.currentText().lower()
+            if "gutmann" in m:
                 method, passes = "random", 7
-            elif "dod" in method_text:
+            elif "dod" in m:
                 method, passes = "zeros", 3
-            elif "random" in method_text:
+            elif "random" in m:
                 method, passes = "random", 1
             else:
                 method, passes = "zero", 1
-            return {
-                "method": method,
-                "passes": passes,
-                "verify": self.verify.isChecked()
-            }
+            return {"method": method, "passes": passes, "verify": self.verify.isChecked()}
         return None
 
 
 class ChangeDriveLetterDialog(EaseusStyledDialog):
     def __init__(self, parent=None):
-        super().__init__("Change Drive Letter", "Assign a new letter to selected partition.", parent)
+        super().__init__("Change Drive Letter", "Assign an available drive letter to this partition.", parent)
         self._add_label("New drive letter")
         self.letter_combo = QComboBox()
-        self.letter_combo.addItems([chr(c) for c in range(ord('C'), ord('Z') + 1)])
+        self.letter_combo.addItems([f"{chr(c)}:" for c in range(ord("C"), ord("Z") + 1)])
         self.body.addWidget(self.letter_combo)
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
-            return {"drive_letter": self.letter_combo.currentText().upper()}
-        return None
-
-
-class DeletePartitionDialog(EaseusStyledDialog):
-    def __init__(self, parent=None):
-        super().__init__("Delete Partition", "Remove the selected partition.", parent)
-        self._add_hint("Are you sure you want to delete this partition?")
-        self._add_hint("Warning: All data on the partition will be lost.", warning=True)
-        self.wipe = QCheckBox("Wipe partition data (secure erase)")
-        self.body.addWidget(self.wipe)
-
-    def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            return {"wipe_data": self.wipe.isChecked()}
+            return {"drive_letter": self.letter_combo.currentText().replace(":", "").upper()}
         return None
 
 
 class CreatePartitionDialog(EaseusStyledDialog):
+    """Frameless Create Partition dialog with live interactive handle bar."""
+
     def __init__(self, max_gb=50, parent=None):
-        super().__init__("Create Partition", "Allocate unallocated space into a new volume.", parent)
-        self._add_label("Partition label")
+        super().__init__("Create Partition", "Configure partition size, filesystem, and drive letter.", parent, width=610)
+        max_gb = max(1, int(max_gb))
+        init_gb = max(1, min(max_gb, 20))
+
+        self.handle_bar = InteractivePartitionHandleBar(float(max_gb), 1.0, float(init_gb), False)
+        self.body.addWidget(self.handle_bar)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+
+        grid.addWidget(QLabel("Partition label:"), 0, 0)
         self.label_input = QLineEdit("New Volume")
-        self.body.addWidget(self.label_input)
+        grid.addWidget(self.label_input, 0, 1)
 
-        self._add_label("Partition size (GB)")
+        grid.addWidget(QLabel("Partition size:"), 0, 2)
         self.size_input = QSpinBox()
-        self.size_input.setRange(1, max(1, int(max_gb)))
-        self.size_input.setValue(max(1, min(int(max_gb), 20)))
-        self.body.addWidget(self.size_input)
+        self.size_input.setSuffix(" GB")
+        self.size_input.setRange(1, max_gb)
+        self.size_input.setValue(init_gb)
+        grid.addWidget(self.size_input, 0, 3)
 
-        self._add_label("File system")
+        grid.addWidget(QLabel("File system:"), 1, 0)
         self.fs_combo = QComboBox()
         self.fs_combo.addItems(["NTFS", "EXT4", "FAT32", "EXFAT"])
-        self.body.addWidget(self.fs_combo)
+        grid.addWidget(self.fs_combo, 1, 1)
 
-        self._add_label("Drive letter")
+        grid.addWidget(QLabel("Drive letter:"), 1, 2)
         self.letter_combo = QComboBox()
-        self.letter_combo.addItems([chr(c) for c in range(ord('E'), ord('Z') + 1)])
-        self.body.addWidget(self.letter_combo)
+        self.letter_combo.addItems([chr(c) for c in range(ord("E"), ord("Z") + 1)])
+        grid.addWidget(self.letter_combo, 1, 3)
 
-        self._add_label("Create as")
+        grid.addWidget(QLabel("Create as:"), 2, 0)
         self.type_combo = QComboBox()
         self.type_combo.addItems(["Primary", "Logical"])
-        self.body.addWidget(self.type_combo)
+        grid.addWidget(self.type_combo, 2, 1)
+
+        self.body.addLayout(grid)
+        self.handle_bar.sizeChanged.connect(lambda v: self.size_input.setValue(max(1, int(round(v)))))
+        self.size_input.valueChanged.connect(lambda v: self.handle_bar.set_target_gb(float(v)))
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
@@ -525,59 +2012,11 @@ class CreatePartitionDialog(EaseusStyledDialog):
         return None
 
 
-class PropertiesDialog(EaseusStyledDialog):
-    def __init__(self, title, properties_list, parent=None):
-        super().__init__(title, "Detailed hardware and filesystem attributes.", parent)
-        for key, value in properties_list:
-            row = QHBoxLayout()
-            k_lbl = QLabel(f"{key}:")
-            k_lbl.setFixedWidth(140)
-            k_lbl.setStyleSheet("font-size: 12px; color: #64748b; font-weight: 600;")
-            v_lbl = QLabel(str(value))
-            v_lbl.setStyleSheet("font-size: 12px; color: #1e293b; font-weight: 600;")
-            row.addWidget(k_lbl)
-            row.addWidget(v_lbl, 1)
-            self.body.addLayout(row)
-        self.buttons.button(QDialogButtonBox.Ok).setText("OK")
-        cancel_btn = self.buttons.button(QDialogButtonBox.Cancel)
-        if cancel_btn:
-            cancel_btn.hide()
-
-
-class MergeDialog(EaseusStyledDialog):
-    """Merge selected partition with an adjacent volume or unallocated space."""
-
-    def __init__(self, source_label: str, candidates: list, parent=None):
-        super().__init__("Merge Partitions", f"Combine adjacent volume into {source_label} without data loss.", parent)
-        self._source_label = source_label
-        self._add_label("Source partition")
-        src_lbl = QLabel(source_label)
-        src_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; padding: 6px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px;")
-        self.body.addWidget(src_lbl)
-
-        self._add_label("Merge into target partition")
-        self.target_combo = QComboBox()
-        items = [c for c in candidates if c != source_label] or ["D:", "Adjacent Unallocated"]
-        self.target_combo.addItems(items)
-        self.body.addWidget(self.target_combo)
-        self._add_hint("A new folder for merged files will be created inside the target partition.")
-
-    def get_values(self):
-        if self.exec_() == QDialog.Accepted:
-            return {
-                "source_partition_id": self._source_label,
-                "target_partition_id": self.target_combo.currentText(),
-            }
-        return None
-
-
 class ChangeClusterSizeDialog(EaseusStyledDialog):
-    """Change allocation unit (cluster) size for volume performance/space efficiency."""
-
     def __init__(self, partition_label: str, fs_type: str = "NTFS", parent=None):
         super().__init__("Change Cluster Size", f"Adjust allocation unit size on {partition_label} ({fs_type}).", parent)
         self._fs_type = fs_type or "NTFS"
-        self._add_label("Cluster size")
+        self._add_label("New cluster size")
         self.cluster_combo = QComboBox()
         self.cluster_combo.addItems(["4 KB (Default)", "8 KB", "16 KB", "32 KB", "64 KB"])
         self.body.addWidget(self.cluster_combo)
@@ -594,13 +2033,10 @@ class ChangeClusterSizeDialog(EaseusStyledDialog):
 
 
 class ExplorePartitionDialog(EaseusStyledDialog):
-    """Read-only EaseUS-style partition directory inspector."""
-
     def __init__(self, partition_info: dict, parent=None):
         dev = partition_info.get("device", "Partition")
         fs = partition_info.get("file_system", "NTFS")
-        super().__init__(f"Explore {dev}", f"Browse top-level folders and system files ({fs}).", parent)
-        self.setMinimumWidth(580)
+        super().__init__(f"Explore {dev}", f"Browse top-level folders and system files ({fs}).", parent, width=600)
 
         table = QTableWidget(0, 4)
         table.setHorizontalHeaderLabels(["Name", "Type", "Size", "Modified"])
@@ -609,8 +2045,8 @@ class ExplorePartitionDialog(EaseusStyledDialog):
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.setMinimumHeight(230)
         table.setStyleSheet("""
-            QTableWidget { border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; background: white; }
-            QHeaderView::section { background: #f8fafc; border: none; padding: 7px; font-weight: bold; color: #475569; font-size: 11px; }
+            QTableWidget { border: 1px solid #e2e8f0; border-radius: 5px; font-size: 12px; background: white; }
+            QHeaderView::section { background: #f1f5f9; border: none; padding: 7px; font-weight: bold; color: #475569; font-size: 11px; }
         """)
 
         entries = []
@@ -642,15 +2078,10 @@ class ExplorePartitionDialog(EaseusStyledDialog):
                 table.setItem(r, c, QTableWidgetItem(val))
 
         self.body.addWidget(table)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Close")
-        cancel_btn = self.buttons.button(QDialogButtonBox.Cancel)
-        if cancel_btn:
-            cancel_btn.hide()
+        self.set_button_labels("Close", None)
 
 
 class VirtualDiskDialog(EaseusStyledDialog):
-    """Create or attach a virtual disk (.vhd/.vhdx) inside Partition Manager."""
-
     def __init__(self, parent=None):
         super().__init__("Virtual Disk", "Create or attach a virtual VHD/VHDX drive to My Disks.", parent)
         self._add_label("Virtual disk label")
@@ -676,5 +2107,3 @@ class VirtualDiskDialog(EaseusStyledDialog):
                 "pt_table": self.pt_combo.currentText(),
             }
         return None
-
-

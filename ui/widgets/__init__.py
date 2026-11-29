@@ -7,7 +7,9 @@ the application.
 
 from .dialogs import (
     CustomMessageBox,
+    ConfirmOperationDialog,
     ResizeDialog,
+    AdjustLayoutDialog,
     FormatDialog,
     CloneDialog,
     LabelDialog,
@@ -31,11 +33,14 @@ from .dialogs import (
     ChangeClusterSizeDialog,
     ExplorePartitionDialog,
     VirtualDiskDialog,
+    DiskHealthDialog,
 )
 
 __all__ = [
     'CustomMessageBox',
+    'ConfirmOperationDialog',
     'ResizeDialog',
+    'AdjustLayoutDialog',
     'FormatDialog',
     'CloneDialog',
     'LabelDialog',
@@ -59,4 +64,5 @@ __all__ = [
     'ChangeClusterSizeDialog',
     'ExplorePartitionDialog',
     'VirtualDiskDialog',
+    'DiskHealthDialog',
 ]
