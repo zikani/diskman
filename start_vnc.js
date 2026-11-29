@@ -1,0 +1,187 @@
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const PORT = 3000;
+const DISPLAY = ':99';
+const VNC_PORT = 5900;
+const WS_PORT = 6080;
+const NOVNC_DIR = '/usr/share/novnc';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+};
+
+const children = [];
+let shuttingDown = false;
+
+function cleanupDisplayLock() {
+  for (const lockFile of ['/tmp/.X99-lock', '/tmp/.X11-unix/X99']) {
+    try {
+      if (fs.existsSync(lockFile)) {
+        fs.unlinkSync(lockFile);
+      }
+    } catch (_) {}
+  }
+}
+
+function spawnProc(cmd, args, options = {}) {
+  const proc = spawn(cmd, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    ...options,
+  });
+  children.push(proc);
+  proc.stdout.on('data', (d) => process.stdout.write(`[${cmd}] ${d}`));
+  proc.stderr.on('data', (d) => process.stderr.write(`[${cmd}] ${d}`));
+  return proc;
+}
+
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const proc of children) {
+    try {
+      proc.kill('SIGTERM');
+    } catch (_) {}
+  }
+  setTimeout(() => process.exit(0), 300);
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+function startDesktopStack() {
+  cleanupDisplayLock();
+  try {
+    fs.mkdirSync('/tmp/runtime-root', { recursive: true, mode: 0o700 });
+  } catch (_) {}
+
+  const displayEnv = {
+    ...process.env,
+    DISPLAY,
+    QT_X11_NO_MITSHM: '1',
+    PYTHONUNBUFFERED: '1',
+    XDG_RUNTIME_DIR: '/tmp/runtime-root',
+  };
+
+  spawnProc('Xvfb', [DISPLAY, '-screen', '0', '1280x800x24', '-ac']);
+
+  setTimeout(() => {
+    if (shuttingDown) return;
+    spawnProc('openbox', [], { env: displayEnv });
+
+    spawnProc('x11vnc', [
+      '-display',
+      DISPLAY,
+      '-forever',
+      '-shared',
+      '-nopw',
+      '-rfbport',
+      String(VNC_PORT),
+      '-noxdamage',
+      '-quiet',
+    ]);
+
+    spawnProc('websockify', [`127.0.0.1:${WS_PORT}`, `127.0.0.1:${VNC_PORT}`]);
+
+    const launchApp = () => {
+      if (shuttingDown) return;
+      const appProc = spawnProc('python3', ['main.py', '--safe'], {
+        env: displayEnv,
+        cwd: __dirname,
+      });
+      appProc.on('exit', (code) => {
+        if (!shuttingDown) {
+          console.log(`[diskman] exited with code ${code}; restarting in 1.5s...`);
+          setTimeout(launchApp, 1500);
+        }
+      });
+    };
+
+    setTimeout(launchApp, 700);
+  }, 600);
+}
+
+function startHttpProxyServer() {
+  const server = http.createServer((req, res) => {
+    const reqUrl = (req.url || '/').split('?')[0];
+
+    if (reqUrl === '/' || reqUrl === '/index.html') {
+      res.writeHead(302, {
+        Location: '/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=1000&path=websockify',
+      });
+      res.end();
+      return;
+    }
+
+    const safePath = path.normalize(reqUrl).replace(/^(\.\.[/\\])+/, '');
+    const filePath = path.join(NOVNC_DIR, safePath);
+
+    if (!filePath.startsWith(NOVNC_DIR)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    fs.stat(filePath, (err, stats) => {
+      if (err || !stats.isFile()) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+      });
+      fs.createReadStream(filePath).pipe(res);
+    });
+  });
+
+  server.on('upgrade', (req, clientSocket, head) => {
+    const upstream = net.connect(WS_PORT, '127.0.0.1', () => {
+      let reqHeaders = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        reqHeaders += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+      }
+      reqHeaders += '\r\n';
+      upstream.write(reqHeaders);
+      if (head && head.length) {
+        upstream.write(head);
+      }
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+
+    upstream.on('error', () => {
+      try {
+        clientSocket.destroy();
+      } catch (_) {}
+    });
+    clientSocket.on('error', () => {
+      try {
+        upstream.destroy();
+      } catch (_) {}
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`DiskMan noVNC server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startDesktopStack();
+startHttpProxyServer();

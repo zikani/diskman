@@ -199,7 +199,8 @@ def lock_volume(drive_letter: str) -> Optional[int]:
         
     try:
         # Format as \\.\C:
-        drive_path = f"\\\\.\\{drive_letter.replace('\\', '').strip()}"
+        clean_letter = drive_letter.replace('\\', '').strip()
+        drive_path = f"\\\\.\\{clean_letter}"
         
         # GENERIC_READ | GENERIC_WRITE = 0x80000000 | 0x40000000
         # FILE_SHARE_READ | FILE_SHARE_WRITE = 0x00000001 | 0x00000002

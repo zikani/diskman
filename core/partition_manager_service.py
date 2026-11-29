@@ -51,9 +51,11 @@ class PartitionManagerService:
         is_system_partition = self.is_system_partition(disk_device, partition_label)
         
         return {
+            "Create Partition": is_unallocated,
             "Clone Partition": is_primary_or_logical,
             "Resize / Move": is_primary_or_logical or is_unallocated,
             "Delete Partition": is_primary_or_logical and not is_system_partition,
+            "Delete All": not is_system_partition,
             "Format Partition": is_primary_or_logical and not is_system_partition,
             "Change Label": is_primary_or_logical,
             "Change Drive Letter": is_primary_or_logical,

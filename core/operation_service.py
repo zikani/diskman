@@ -196,7 +196,22 @@ class OperationService:
                 verify_data=bool(params.get("verify_data", params.get("verify", True))),
                 resize_target=bool(params.get("resize_target", False)),
             )
-        if queued.action == "Resize / Move":
+        if queued.action == "Create Partition":
+            fs_value = str(params.get("fs_type", "ntfs")).upper()
+            try:
+                fs_type = FileSystem[fs_value]
+            except KeyError:
+                fs_type = FileSystem.NTFS
+            return CreatePartitionOperation(
+                disk_id=queued.disk_id,
+                size=int(params.get("size", 10 * 1024 ** 3)),
+                fs_type=fs_type,
+                label=str(params.get("label", "")).strip(),
+                drive_letter=str(params.get("drive_letter", "")).strip(),
+                quick_format=bool(params.get("quick_format", True)),
+                primary=bool(params.get("primary", True)),
+            )
+        if queued.action in {"Resize / Move", "Resize/Move"}:
             return ResizePartitionOperation(
                 partition_id=queued.partition_id,
                 new_size=params.get("new_size"),
@@ -207,6 +222,13 @@ class OperationService:
                 partition_id=queued.partition_id,
                 wipe_data=bool(params.get("wipe_data", False)),
                 force_delete=bool(params.get("force_delete", False)),
+            )
+        if queued.action == "Delete All":
+            return WipeDiskOperation(
+                disk_id=queued.disk_id,
+                method=WipeMethod.QUICK,
+                passes=1,
+                verify=False,
             )
         if queued.action in {"Format Partition", "Format"}:
             fs_value = str(params.get("fs_type", "ntfs")).upper()

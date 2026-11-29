@@ -25,6 +25,8 @@ from .dialogs import (
     WipeDiskDialog,
     ChangeDriveLetterDialog,
     DeletePartitionDialog,
+    CreatePartitionDialog,
+    PropertiesDialog,
 )
 
 __all__ = [
@@ -47,4 +49,6 @@ __all__ = [
     'WipeDiskDialog',
     'ChangeDriveLetterDialog',
     'DeletePartitionDialog',
+    'CreatePartitionDialog',
+    'PropertiesDialog',
 ]

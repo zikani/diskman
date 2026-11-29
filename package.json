@@ -1,0 +1,13 @@
+{
+  "name": "diskman-vnc",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DiskMan PyQt5 desktop application streamed via Xvfb + x11vnc + noVNC",
+  "scripts": {
+    "dev": "node start_vnc.js",
+    "start": "node start_vnc.js",
+    "build": "python3 -m py_compile main.py ui/main_window.py ui/disk_utils.py",
+    "test": "python3 -m unittest discover tests",
+    "lint": "python3 -m py_compile main.py ui/main_window.py ui/disk_utils.py"
+  }
+}

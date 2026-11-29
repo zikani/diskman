@@ -40,7 +40,7 @@ class ResizePartitionOperation(BaseOperation):
             if cancelled := self._run_step(0.1, delay=0.1):
                 return cancelled
 
-            safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
+            safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1" or platform.system() != "Windows"
 
             if not safe_mode:
                 if not is_admin():

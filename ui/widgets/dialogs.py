@@ -478,3 +478,64 @@ class DeletePartitionDialog(EaseusStyledDialog):
         if self.exec_() == QDialog.Accepted:
             return {"wipe_data": self.wipe.isChecked()}
         return None
+
+
+class CreatePartitionDialog(EaseusStyledDialog):
+    def __init__(self, max_gb=50, parent=None):
+        super().__init__("Create Partition", "Allocate unallocated space into a new volume.", parent)
+        self._add_label("Partition label")
+        self.label_input = QLineEdit("New Volume")
+        self.body.addWidget(self.label_input)
+
+        self._add_label("Partition size (GB)")
+        self.size_input = QSpinBox()
+        self.size_input.setRange(1, max(1, int(max_gb)))
+        self.size_input.setValue(max(1, min(int(max_gb), 20)))
+        self.body.addWidget(self.size_input)
+
+        self._add_label("File system")
+        self.fs_combo = QComboBox()
+        self.fs_combo.addItems(["NTFS", "EXT4", "FAT32", "EXFAT"])
+        self.body.addWidget(self.fs_combo)
+
+        self._add_label("Drive letter")
+        self.letter_combo = QComboBox()
+        self.letter_combo.addItems([chr(c) for c in range(ord('E'), ord('Z') + 1)])
+        self.body.addWidget(self.letter_combo)
+
+        self._add_label("Create as")
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(["Primary", "Logical"])
+        self.body.addWidget(self.type_combo)
+
+    def get_values(self):
+        if self.exec_() == QDialog.Accepted:
+            return {
+                "label": self.label_input.text().strip() or "New Volume",
+                "size": self.size_input.value() * (1024 ** 3),
+                "fs_type": self.fs_combo.currentText(),
+                "drive_letter": self.letter_combo.currentText(),
+                "primary": self.type_combo.currentText() == "Primary",
+                "quick_format": True,
+            }
+        return None
+
+
+class PropertiesDialog(EaseusStyledDialog):
+    def __init__(self, title, properties_list, parent=None):
+        super().__init__(title, "Detailed hardware and filesystem attributes.", parent)
+        for key, value in properties_list:
+            row = QHBoxLayout()
+            k_lbl = QLabel(f"{key}:")
+            k_lbl.setFixedWidth(140)
+            k_lbl.setStyleSheet("font-size: 12px; color: #64748b; font-weight: 600;")
+            v_lbl = QLabel(str(value))
+            v_lbl.setStyleSheet("font-size: 12px; color: #1e293b; font-weight: 600;")
+            row.addWidget(k_lbl)
+            row.addWidget(v_lbl, 1)
+            self.body.addLayout(row)
+        self.buttons.button(QDialogButtonBox.Ok).setText("OK")
+        cancel_btn = self.buttons.button(QDialogButtonBox.Cancel)
+        if cancel_btn:
+            cancel_btn.hide()
+
