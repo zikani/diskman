@@ -2,7 +2,7 @@ const http = require('http');
 const net = require('net');
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const PORT = 3000;
 const DISPLAY = ':99';
@@ -28,6 +28,46 @@ const MIME_TYPES = {
 const children = [];
 let shuttingDown = false;
 
+function hasCmd(cmd) {
+  const res = spawnSync('which', [cmd], { stdio: 'ignore' });
+  return res.status === 0;
+}
+
+function hasPythonDeps() {
+  const res = spawnSync('python3', ['-c', 'import PyQt5.QtWidgets, PyQt5.QtSvg, psutil'], { stdio: 'ignore' });
+  return res.status === 0;
+}
+
+function ensureRuntimeDependencies() {
+  const ready =
+    hasCmd('Xvfb') &&
+    hasCmd('openbox') &&
+    hasCmd('x11vnc') &&
+    hasCmd('websockify') &&
+    fs.existsSync(NOVNC_DIR) &&
+    hasPythonDeps();
+
+  if (ready) return;
+
+  console.log('[diskman] Installing missing X11 / noVNC / PyQt5 runtime packages...');
+  const pkgs = [
+    'xvfb', 'openbox', 'x11vnc', 'websockify', 'novnc',
+    'python3-pyqt5', 'python3-pyqt5.qtsvg', 'python3-psutil',
+    'fonts-dejavu-core', 'libxkbcommon-x11-0', 'libxcb-xinerama0',
+    'libxcb-icccm4', 'libxcb-image0', 'libxcb-keysyms1',
+    'libxcb-render-util0', 'libgl1',
+  ];
+  const env = { ...process.env, DEBIAN_FRONTEND: 'noninteractive' };
+  spawnSync('apt-get', ['update'], { env, stdio: 'inherit' });
+  const installRes = spawnSync('apt-get', ['install', '-y', '--no-install-recommends', ...pkgs], {
+    env,
+    stdio: 'inherit',
+  });
+  if (installRes.status !== 0) {
+    console.error('[diskman] Warning: apt-get install exited with status', installRes.status);
+  }
+}
+
 function cleanupDisplayLock() {
   for (const lockFile of ['/tmp/.X99-lock', '/tmp/.X11-unix/X99']) {
     try {
@@ -44,6 +84,9 @@ function spawnProc(cmd, args, options = {}) {
     ...options,
   });
   children.push(proc);
+  proc.on('error', (err) => {
+    console.error(`[${cmd}] failed to start: ${err.message}`);
+  });
   proc.stdout.on('data', (d) => process.stdout.write(`[${cmd}] ${d}`));
   proc.stderr.on('data', (d) => process.stderr.write(`[${cmd}] ${d}`));
   return proc;
@@ -64,6 +107,7 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 function startDesktopStack() {
+  ensureRuntimeDependencies();
   cleanupDisplayLock();
   try {
     fs.mkdirSync('/tmp/runtime-root', { recursive: true, mode: 0o700 });

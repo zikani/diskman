@@ -1,4 +1,4 @@
-"""EaseUS Partition Master style shared widgets and dedicated pages."""
+"""DiskMan Partition Manager style shared widgets and dedicated pages."""
 import os
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame,
@@ -25,7 +25,7 @@ def hex_to_rgba(hex_color: str, alpha: float) -> str:
 
 
 def _draw_vector_glyph(p: QPainter, name: str, s: float, fg: QColor):
-    """Draw crisp 2x-supersampled EaseUS-style outline glyph inside [0..s, 0..s]."""
+    """Draw crisp 2x-supersampled DiskMan outline glyph inside [0..s, 0..s]."""
     pen = QPen(fg, max(1.4, s * 0.085), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
@@ -176,7 +176,7 @@ def _draw_vector_glyph(p: QPainter, name: str, s: float, fg: QColor):
         p.drawEllipse(r(0.35, 0.58, 0.30, 0.28))
         p.drawLine(QPointF(0.50 * s, 0.34 * s), QPointF(0.50 * s, 0.68 * s))
     elif name == "disk_drive":
-        # EaseUS realistic horizontal disk tray glyph
+        # DiskMan realistic horizontal disk tray glyph
         p.drawRoundedRect(r(0.12, 0.52, 0.76, 0.32), s * 0.06, s * 0.06)
         p.drawLine(QPointF(0.14 * s, 0.52 * s), QPointF(0.26 * s, 0.24 * s))
         p.drawLine(QPointF(0.86 * s, 0.52 * s), QPointF(0.74 * s, 0.24 * s))
@@ -213,7 +213,7 @@ def load_svg_icon(icon_name: str, color: str = None, size: int = 18) -> QIcon:
 
 
 class _ModeCard(QFrame):
-    """Clickable EaseUS-style mode selection card with crisp icon, bold title, and wrapped description."""
+    """Clickable DiskMan mode selection card with crisp icon, bold title, and wrapped description."""
 
     clicked = pyqtSignal()
 
@@ -277,7 +277,7 @@ class _ModeCard(QFrame):
 
 
 def format_capacity(size_bytes: float) -> str:
-    """Format byte count nicely like EaseUS (MB for <1GB, GB otherwise)."""
+    """Format byte count nicely cleanly (MB for <1GB, GB otherwise)."""
     if size_bytes <= 0:
         return "0 MB"
     gb = size_bytes / (1024 ** 3)
@@ -287,8 +287,8 @@ def format_capacity(size_bytes: float) -> str:
     return f"{gb:.2f} GB"
 
 
-class EaseusTelemetryChip(QFrame):
-    """Compact EaseUS health/temperature chip with subtle bottom indicator bar."""
+class DiskManTelemetryChip(QFrame):
+    """Compact DiskMan health/temperature chip with subtle bottom indicator bar."""
 
     clicked = pyqtSignal()
 
@@ -297,10 +297,10 @@ class EaseusTelemetryChip(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(32)
         self.setStyleSheet("""
-            EaseusTelemetryChip {
+            DiskManTelemetryChip {
                 background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;
             }
-            EaseusTelemetryChip:hover {
+            DiskManTelemetryChip:hover {
                 background: #f1f5f9; border-color: #cbd5e1;
             }
         """)
@@ -346,8 +346,8 @@ class EaseusTelemetryChip(QFrame):
             super().mousePressEvent(event)
 
 
-class EaseusPartitionBlock(QWidget):
-    """Single EaseUS-style partition tile: progress bar above + 2-line caption below."""
+class DiskManPartitionBlock(QWidget):
+    """Single DiskMan partition tile: progress bar above + 2-line caption below."""
 
     clicked = pyqtSignal(str, str, dict)
 
@@ -384,7 +384,7 @@ class EaseusPartitionBlock(QWidget):
         w = self.width()
         h = self.height()
 
-        # Selection box wrapping the ENTIRE tile (bar + caption), matching EaseUS 100%
+        # Selection box wrapping the ENTIRE tile (bar + caption), across the full tile
         if self.selected:
             painter.setPen(QPen(QColor("#2d7fea"), 1.5))
             painter.setBrush(QBrush(QColor("#f9fbff")))
@@ -471,8 +471,8 @@ class EaseusPartitionBlock(QWidget):
                 painter.drawText(QRect(badge_x, 56, 12, 12), Qt.AlignCenter, "!")
 
 
-class EaseusDiskCard(QFrame):
-    """EaseUS-style physical disk card with proportional partition bar and click selection."""
+class DiskManDiskCard(QFrame):
+    """DiskMan physical disk card with proportional partition bar and click selection."""
 
     diskSelected = pyqtSignal(str)
     partitionSelected = pyqtSignal(str, str, str, dict)
@@ -555,7 +555,7 @@ class EaseusDiskCard(QFrame):
 
         total_bytes = sum(max(1, int(p.get("total", 0) or 0)) for p in self.disk_info.partitions)
         for part in self.disk_info.partitions:
-            block = EaseusPartitionBlock(part)
+            block = DiskManPartitionBlock(part)
             block.clicked.connect(self._on_block_clicked)
             part_bytes = max(1, int(part.get("total", 0) or 0))
             raw_pct = (part_bytes / total_bytes) * 100.0 if total_bytes > 0 else 10.0
@@ -629,7 +629,7 @@ class EaseusDiskCard(QFrame):
     def _update_card_style(self):
         if self.is_disk_selected:
             self.setStyleSheet("""
-                EaseusDiskCard {
+                DiskManDiskCard {
                     background-color: #ffffff;
                     border: 2px solid #2d7fea;
                     border-radius: 6px;
@@ -639,12 +639,12 @@ class EaseusDiskCard(QFrame):
             self.model_lbl.setStyleSheet("font-size: 12px; color: #4b84d8;")
         else:
             self.setStyleSheet("""
-                EaseusDiskCard {
+                DiskManDiskCard {
                     background-color: #ffffff;
                     border: 1px solid #e2e8f0;
                     border-radius: 6px;
                 }
-                EaseusDiskCard:hover {
+                DiskManDiskCard:hover {
                     border: 1px solid #93c5fd;
                 }
             """)
@@ -653,7 +653,7 @@ class EaseusDiskCard(QFrame):
 
 
 class DiscoveryPage(QWidget):
-    """EaseUS Discovery page: storage overview, health alerts, and quick actions."""
+    """DiskMan Discovery page: storage overview, health alerts, and quick actions."""
 
     navigateRequested = pyqtSignal(str)
 
@@ -906,7 +906,7 @@ class _CloneWorker(QThread):
 
 
 class DiskClonePage(QWidget):
-    """EaseUS Disk Clone & OS Migration page."""
+    """DiskMan Disk Clone & OS Migration page."""
 
     cloneQueued = pyqtSignal(str, str, str, dict)  # mode, source_disk, target_disk, params
     cloneCompleted = pyqtSignal(str, str, dict)     # src_dev, dst_dev, result
@@ -1108,7 +1108,7 @@ class DiskClonePage(QWidget):
             dev = combo.currentData()
             for idx, d in enumerate(self._disks):
                 if d.device == dev:
-                    card = EaseusDiskCard(d, idx)
+                    card = DiskManDiskCard(d, idx)
                     card.set_selection(combo is self.src_combo)
                     container.addWidget(card)
                     break
@@ -1192,7 +1192,7 @@ class _RecoveryScanWorker(QThread):
 
 
 class PartitionRecoveryPage(QWidget):
-    """EaseUS Partition Recovery wizard page."""
+    """DiskMan Partition Recovery wizard page."""
 
     recoverQueued = pyqtSignal(str, str)  # disk_device, scan_type
 
@@ -1327,7 +1327,7 @@ class PartitionRecoveryPage(QWidget):
         dev = self.disk_combo.currentData()
         for idx, d in enumerate(self._disks):
             if d.device == dev:
-                card = EaseusDiskCard(d, idx)
+                card = DiskManDiskCard(d, idx)
                 card.set_selection(True)
                 self.disk_preview_box.addWidget(card)
                 break
@@ -1415,7 +1415,7 @@ class _BootableBuildWorker(QThread):
 
 
 class BootableMediaPage(QWidget):
-    """EaseUS Bootable Media Creator page."""
+    """DiskMan Bootable Media Creator page."""
 
     mediaAction = pyqtSignal(str, str)  # media_type, target
 

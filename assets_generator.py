@@ -4,8 +4,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 def generate_assets():
-    svg_path = Path(r"c:\Users\goon\Documents\New folder (25)\diskman\ui\icons\easeus_partition_master_icons.svg")
-    output_dir = Path(r"c:\Users\goon\Documents\New folder (25)\diskman\ui\icons\generated")
+    project_root = Path(__file__).resolve().parent
+    svg_path = project_root / "ui" / "icons" / "diskman_icons.svg"
+    output_dir = project_root / "ui" / "icons" / "generated"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if not svg_path.exists():

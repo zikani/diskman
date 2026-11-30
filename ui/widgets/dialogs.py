@@ -16,15 +16,15 @@ from PyQt5.QtGui import (
 
 from core.operations.disk_ops.surface_test import SurfaceTestOperation
 from core.toolkit import ToolkitService
-from .easeus_pages import load_svg_icon, format_capacity, hex_to_rgba
+from .diskman_pages import load_svg_icon, format_capacity, hex_to_rgba
 
 
 # ---------------------------------------------------------------------------
-# Reusable Frameless EaseUS Helper Widgets
+# Reusable Frameless DiskMan Helper Widgets
 # ---------------------------------------------------------------------------
 
 class DonutUsageWidget(QWidget):
-    """Smooth EaseUS-style ring chart for the Details -> Usage tab."""
+    """Smooth DiskMan ring chart for the Details -> Usage tab."""
 
     def __init__(self, used_bytes: float, total_bytes: float, parent=None):
         super().__init__(parent)
@@ -69,7 +69,7 @@ class DonutUsageWidget(QWidget):
 
 
 class RadialGaugeWidget(QWidget):
-    """Speedometer / temperature gauge used inside EaseUS DiskHealth cards."""
+    """Speedometer / temperature gauge used inside DiskMan DiskHealth cards."""
 
     def __init__(self, mode: str = "status", percent: float = 0.65,
                  accent: str = "#ea580c", parent=None):
@@ -152,7 +152,7 @@ class RadialGaugeWidget(QWidget):
 
 
 class SectorGridWidget(QWidget):
-    """Dense EaseUS Surface Test block grid (scanned blue, bad red, pending gray)."""
+    """Dense DiskMan Surface Test block grid (scanned blue, bad red, pending gray)."""
 
     def __init__(self, cols: int = 58, rows: int = 16, parent=None):
         super().__init__(parent)
@@ -435,7 +435,7 @@ class DialogPartitionTile(QFrame):
 
 
 class DialogDiskStrip(QFrame):
-    """Compact horizontal EaseUS disk layout strip used inside dialogs."""
+    """Compact horizontal DiskMan disk layout strip used inside dialogs."""
     partitionSelected = pyqtSignal(dict)
     selectionCheckedChanged = pyqtSignal(list)
     partitionResized = pyqtSignal(float)
@@ -528,8 +528,8 @@ class DialogDiskStrip(QFrame):
 # Frameless Base Dialog
 # ---------------------------------------------------------------------------
 
-class EaseusStyledDialog(QDialog):
-    """Shared EaseUS-inspired FRAMELESS dialog base across every action & tool."""
+class DiskManStyledDialog(QDialog):
+    """Shared DiskMan FRAMELESS dialog base across every action & tool."""
 
     def __init__(self, title, subtitle="", parent=None, show_help: bool = True,
                  menu_button: bool = False, width: int = 580):
@@ -775,7 +775,7 @@ class EaseusStyledDialog(QDialog):
         return lbl
 
     def _add_alert_row(self, text: str, warning: bool = True, subtext: str = ""):
-        """EaseUS Delete/Confirm style alert row with large circular icon on left."""
+        """DiskMan Delete/Confirm style alert row with large circular icon on left."""
         row = QHBoxLayout()
         row.setContentsMargins(6, 10, 6, 10)
         row.setSpacing(16)
@@ -814,8 +814,8 @@ class EaseusStyledDialog(QDialog):
 # Confirmation & Message Dialogs (Zero Native OS QMessageBox Frames!)
 # ---------------------------------------------------------------------------
 
-class CustomMessageBox(EaseusStyledDialog):
-    """Frameless EaseUS-style message box."""
+class CustomMessageBox(DiskManStyledDialog):
+    """Frameless DiskMan message box."""
 
     def __init__(self, title, message, parent=None, warning: bool = False):
         super().__init__(title, "", parent, show_help=False, width=480)
@@ -823,8 +823,8 @@ class CustomMessageBox(EaseusStyledDialog):
         self.set_button_labels("Done", None)
 
 
-class ConfirmOperationDialog(EaseusStyledDialog):
-    """Frameless EaseUS confirmation dialog matching delete_169eac47.JPG."""
+class ConfirmOperationDialog(DiskManStyledDialog):
+    """Frameless DiskMan confirmation dialog for partition operations."""
 
     def __init__(self, title: str, message: str, subtext: str = "",
                  warning: bool = True, parent=None):
@@ -833,8 +833,8 @@ class ConfirmOperationDialog(EaseusStyledDialog):
         self.set_button_labels("Yes", "No")
 
 
-class DeletePartitionDialog(EaseusStyledDialog):
-    """Frameless Delete Partition confirmation matching delete_169eac47.JPG."""
+class DeletePartitionDialog(DiskManStyledDialog):
+    """Frameless Delete Partition confirmation for partition operations."""
 
     def __init__(self, partition_label: str = "", parent=None):
         super().__init__("Delete Partition", "", parent, show_help=False, width=520)
@@ -858,8 +858,8 @@ class DeletePartitionDialog(EaseusStyledDialog):
 # Partition & Disk Details Dialog (matching driveman_details_64ff1bdc.JPG)
 # ---------------------------------------------------------------------------
 
-class PropertiesDialog(EaseusStyledDialog):
-    """Frameless 3-tab EaseUS Details dialog (Usage Donut / Partition info / NTFS info)."""
+class PropertiesDialog(DiskManStyledDialog):
+    """Frameless 3-tab DiskMan Details dialog (Usage Donut / Partition info / NTFS info)."""
 
     def __init__(self, title, properties_list, parent=None, target_info=None):
         super().__init__(title, "", parent, show_help=True, width=575)
@@ -1016,11 +1016,11 @@ class PropertiesDialog(EaseusStyledDialog):
 
 
 # ---------------------------------------------------------------------------
-# EaseUS DiskHealth Dialog (matching health_dialog_24ae132a.JPG)
+# DiskMan DiskHealth Dialog (with live S.M.A.R.T. metrics)
 # ---------------------------------------------------------------------------
 
-class DiskHealthDialog(EaseusStyledDialog):
-    """Frameless EaseUS DiskHealth S.M.A.R.T. & Temperature inspection modal."""
+class DiskHealthDialog(DiskManStyledDialog):
+    """Frameless DiskMan DiskHealth S.M.A.R.T. & Temperature inspection modal."""
 
     def __init__(self, disks=None, initial_disk_device=None,
                  performance_service=None, parent=None):
@@ -1288,8 +1288,8 @@ class DiskHealthDialog(EaseusStyledDialog):
 # Resize/Move & Adjust Disk Layout Dialogs (resize_88003123.JPG & shrink_73332e99.JPG)
 # ---------------------------------------------------------------------------
 
-class ResizeDialog(EaseusStyledDialog):
-    """Frameless EaseUS Resize/Move Partition dialog matching resize_88003123.JPG."""
+class ResizeDialog(DiskManStyledDialog):
+    """Frameless DiskMan Resize/Move Partition dialog with interactive drag handles."""
 
     def __init__(self, parent=None, disk_info=None, disk_index: int = 0, partition_dict=None):
         super().__init__("Resize/Move", "", parent, show_help=True, width=640)
@@ -1409,7 +1409,7 @@ class ResizeDialog(EaseusStyledDialog):
         return None
 
 
-class AdjustLayoutDialog(EaseusStyledDialog):
+class AdjustLayoutDialog(DiskManStyledDialog):
     """Frameless Adjust Disk Layout dialog (Extend/Shrink) matching shrink_73332e99.JPG."""
 
     def __init__(self, disk_info=None, disk_index: int = 0, partition_dict=None, parent=None):
@@ -1488,8 +1488,8 @@ class AdjustLayoutDialog(EaseusStyledDialog):
 # Merge Partitions Dialog (matching merge_8dd8a5e8.JPG)
 # ---------------------------------------------------------------------------
 
-class MergeDialog(EaseusStyledDialog):
-    """Frameless EaseUS Merge dialog with interactive checkable strip & live preview."""
+class MergeDialog(DiskManStyledDialog):
+    """Frameless DiskMan Merge dialog with interactive checkable strip & live preview."""
 
     def __init__(self, source_label: str, candidates: list, parent=None,
                  disk_info=None, disk_index: int = 0):
@@ -1621,7 +1621,7 @@ class _SurfaceScanWorker(QThread):
             self.op.cancel()
 
 
-class SurfaceTestDialog(EaseusStyledDialog):
+class SurfaceTestDialog(DiskManStyledDialog):
     """Frameless live sector-map Surface Test modal matching surface_dialog_aff1abc8.JPG."""
 
     def __init__(self, parent=None, target_name: str = "", total_bytes: float = 0, disk_id: str = None):
@@ -1754,10 +1754,10 @@ class SurfaceTestDialog(EaseusStyledDialog):
 
 
 # ---------------------------------------------------------------------------
-# All Other Disk & Partition Dialogs (Frameless + Unified EaseUS Polish)
+# All Other Disk & Partition Dialogs (Frameless + Unified DiskMan Polish)
 # ---------------------------------------------------------------------------
 
-class FormatDialog(EaseusStyledDialog):
+class FormatDialog(DiskManStyledDialog):
     def __init__(self, parent=None, target_label: str = ""):
         super().__init__(f"Format Partition {target_label}".strip(),
                          "Choose volume filesystem, cluster allocation, and volume label.", parent)
@@ -1785,7 +1785,7 @@ class FormatDialog(EaseusStyledDialog):
         return None
 
 
-class CloneDialog(EaseusStyledDialog):
+class CloneDialog(DiskManStyledDialog):
     def __init__(self, target_disks, parent=None, source_disk_info=None):
         super().__init__("Clone Partition", "Select destination drive to clone partition data.", parent)
         if source_disk_info is not None:
@@ -1807,7 +1807,7 @@ class CloneDialog(EaseusStyledDialog):
         return None
 
 
-class LabelDialog(EaseusStyledDialog):
+class LabelDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Change Label", "Set a new display label for this volume.", parent)
         self._add_label("New volume label")
@@ -1824,7 +1824,7 @@ class LabelDialog(EaseusStyledDialog):
         return None
 
 
-class CheckFileSystemDialog(EaseusStyledDialog):
+class CheckFileSystemDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Check File System", "Inspect filesystem metadata and fix volume errors.", parent)
         self.auto_fix = QCheckBox("Try to fix errors if found")
@@ -1844,7 +1844,7 @@ class CheckFileSystemDialog(EaseusStyledDialog):
         return None
 
 
-class DefragmentDialog(EaseusStyledDialog):
+class DefragmentDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Defragment", "Optimize contiguous file placement for faster reads.", parent)
         self._add_label("Optimization method")
@@ -1863,7 +1863,7 @@ class DefragmentDialog(EaseusStyledDialog):
         return None
 
 
-class SetActiveDialog(EaseusStyledDialog):
+class SetActiveDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Set Active Partition", "", parent, show_help=False, width=500)
         self._add_alert_row(
@@ -1877,7 +1877,7 @@ class SetActiveDialog(EaseusStyledDialog):
         return {} if self.exec_() == QDialog.Accepted else None
 
 
-class HidePartitionDialog(EaseusStyledDialog):
+class HidePartitionDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Hide Partition", "", parent, show_help=False, width=500)
         self._add_alert_row(
@@ -1891,7 +1891,7 @@ class HidePartitionDialog(EaseusStyledDialog):
         return {} if self.exec_() == QDialog.Accepted else None
 
 
-class SetReadOnlyDialog(EaseusStyledDialog):
+class SetReadOnlyDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Set Read-Only", "", parent, show_help=False, width=500)
         self._add_alert_row(
@@ -1905,7 +1905,7 @@ class SetReadOnlyDialog(EaseusStyledDialog):
         return {} if self.exec_() == QDialog.Accepted else None
 
 
-class WipePartitionDialog(EaseusStyledDialog):
+class WipePartitionDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Wipe Partition", "", parent, width=540)
         self._add_alert_row(
@@ -1935,7 +1935,7 @@ class WipePartitionDialog(EaseusStyledDialog):
         return None
 
 
-class RecoverPartitionDialog(EaseusStyledDialog):
+class RecoverPartitionDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Partition Recovery", "Scan unallocated space to restore lost partitions.", parent)
         self._add_label("Scan mode")
@@ -1950,7 +1950,7 @@ class RecoverPartitionDialog(EaseusStyledDialog):
         return None
 
 
-class CloneDiskDialog(EaseusStyledDialog):
+class CloneDiskDialog(DiskManStyledDialog):
     def __init__(self, disks, parent=None):
         super().__init__("Clone Disk / Migrate OS", "Copy all partitions and boot records to another drive.", parent)
         self._add_label("Source disk")
@@ -1977,7 +1977,7 @@ class CloneDiskDialog(EaseusStyledDialog):
         return None
 
 
-class InitializeDiskDialog(EaseusStyledDialog):
+class InitializeDiskDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Convert / Initialize Disk", "Choose target partition table style (MBR or GPT).", parent)
         self._add_label("Partition style")
@@ -1992,7 +1992,7 @@ class InitializeDiskDialog(EaseusStyledDialog):
         return None
 
 
-class RebuildMBRDialog(EaseusStyledDialog):
+class RebuildMBRDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Rebuild MBR", "", parent, show_help=False, width=500)
         self._add_alert_row(
@@ -2006,7 +2006,7 @@ class RebuildMBRDialog(EaseusStyledDialog):
         return {} if self.exec_() == QDialog.Accepted else None
 
 
-class WipeDiskDialog(EaseusStyledDialog):
+class WipeDiskDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Wipe Disk", "", parent, width=540)
         self._add_alert_row("All partitions and data on this disk will be erased!", warning=True)
@@ -2033,7 +2033,7 @@ class WipeDiskDialog(EaseusStyledDialog):
         return None
 
 
-class ChangeDriveLetterDialog(EaseusStyledDialog):
+class ChangeDriveLetterDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Change Drive Letter", "Assign an available drive letter to this partition.", parent)
         self._add_label("New drive letter")
@@ -2047,7 +2047,7 @@ class ChangeDriveLetterDialog(EaseusStyledDialog):
         return None
 
 
-class CreatePartitionDialog(EaseusStyledDialog):
+class CreatePartitionDialog(DiskManStyledDialog):
     """Frameless Create Partition dialog with live interactive handle bar."""
 
     def __init__(self, max_gb=50, parent=None):
@@ -2105,7 +2105,7 @@ class CreatePartitionDialog(EaseusStyledDialog):
         return None
 
 
-class ChangeClusterSizeDialog(EaseusStyledDialog):
+class ChangeClusterSizeDialog(DiskManStyledDialog):
     def __init__(self, partition_label: str, fs_type: str = "NTFS", parent=None):
         super().__init__("Change Cluster Size", f"Adjust allocation unit size on {partition_label} ({fs_type}).", parent)
         self._fs_type = fs_type or "NTFS"
@@ -2125,7 +2125,7 @@ class ChangeClusterSizeDialog(EaseusStyledDialog):
         return None
 
 
-class ExplorePartitionDialog(EaseusStyledDialog):
+class ExplorePartitionDialog(DiskManStyledDialog):
     def __init__(self, partition_info: dict, parent=None):
         dev = partition_info.get("device", "Partition")
         fs = partition_info.get("file_system", "NTFS")
@@ -2175,7 +2175,7 @@ class ExplorePartitionDialog(EaseusStyledDialog):
         self.set_button_labels("Close", None)
 
 
-class VirtualDiskDialog(EaseusStyledDialog):
+class VirtualDiskDialog(DiskManStyledDialog):
     def __init__(self, parent=None):
         super().__init__("Virtual Disk", "Create or attach a virtual VHD/VHDX drive to My Disks.", parent)
         self._add_label("Virtual disk label")
@@ -2244,7 +2244,7 @@ class _ToolkitWorker(QThread):
         self.finished.emit(res)
 
 
-class ToolkitExecutionDialog(EaseusStyledDialog):
+class ToolkitExecutionDialog(DiskManStyledDialog):
     """Frameless real-time progress execution dialog for Toolkit tools."""
 
     toolCompleted = pyqtSignal(str, str, dict)  # tool_name, target_id, result

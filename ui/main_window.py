@@ -55,12 +55,12 @@ from .widgets import (
     DiskHealthDialog,
     ToolkitExecutionDialog,
 )
-from .widgets.easeus_pages import (
+from .widgets.diskman_pages import (
     load_svg_icon,
     format_capacity,
     hex_to_rgba,
-    EaseusTelemetryChip,
-    EaseusDiskCard,
+    DiskManTelemetryChip,
+    DiskManDiskCard,
     DiscoveryPage,
     DiskClonePage,
     PartitionRecoveryPage,
@@ -89,7 +89,7 @@ class _OperationWorker(QThread):
 
 
 class SidebarButton(QPushButton):
-    """EaseUS-style left navigation button with cornflower-blue active pill and optional badge/dot."""
+    """DiskMan left navigation button with cornflower-blue active pill and optional badge/dot."""
 
     def __init__(self, text, icon_name="default", icon_color="#55657a", selected=False,
                  show_dot=False, parent=None):
@@ -169,7 +169,7 @@ class SidebarButton(QPushButton):
 
 
 class OperationButton(QPushButton):
-    """EaseUS-style flat action item for the right contextual sidebar."""
+    """DiskMan flat action item for the right contextual sidebar."""
 
     def __init__(self, text, icon_name="default_op", color="#2d7fea", parent=None):
         super().__init__(f"  {text}", parent)
@@ -261,7 +261,7 @@ class DiskInfoWidget(QWidget):
     def __init__(self, disk_info: DiskInfo, parent=None):
         super().__init__(parent)
         self.disk_info = disk_info
-        self.card = EaseusDiskCard(disk_info, 0)
+        self.card = DiskManDiskCard(disk_info, 0)
         self.card.partitionSelected.connect(
             lambda dev, lbl, pt, _d: self.partitionSelected.emit(dev, lbl, pt)
         )
@@ -271,7 +271,7 @@ class DiskInfoWidget(QWidget):
 
 
 class PartitionManagerPage(QWidget):
-    """EaseUS Partition Master 3-pane workspace: My Disks + Properties + Right Contextual Sidebar."""
+    """DiskMan Partition Manager 3-pane workspace: My Disks + Properties + Right Contextual Sidebar."""
 
     diskSelected = pyqtSignal(str)
     partitionSelected = pyqtSignal(str, str, str)
@@ -390,7 +390,7 @@ class PartitionManagerPage(QWidget):
 
         center_layout.addWidget(self.view_stack, 1)
 
-        # Centered EaseUS Legend Chip
+        # Centered DiskMan Legend Chip
         legend_wrap = QHBoxLayout()
         legend_wrap.addStretch()
         legend_pill = QFrame()
@@ -419,7 +419,7 @@ class PartitionManagerPage(QWidget):
         legend_wrap.addStretch()
         center_layout.addLayout(legend_wrap)
 
-        # Collapsible EaseUS Properties Section
+        # Collapsible DiskMan Properties Section
         props_divider = QFrame()
         props_divider.setFixedHeight(1)
         props_divider.setStyleSheet("background-color: #edf0f5;")
@@ -549,7 +549,7 @@ class PartitionManagerPage(QWidget):
 
         root.addWidget(center, 1)
 
-        # ── Right Contextual Action Sidebar (Exact EaseUS Style) ───────────
+        # ── Right Contextual Action Sidebar (Contextual Actions) ───────────
         self.operations_sidebar = self.create_operations_sidebar()
         root.addWidget(self.operations_sidebar)
 
@@ -592,7 +592,7 @@ class PartitionManagerPage(QWidget):
         self.props_toggle_btn.setText("▸" if self._props_collapsed else "▾")
 
     def create_operations_sidebar(self):
-        """Create EaseUS-style right contextual actions panel."""
+        """Create DiskMan right contextual actions panel."""
         sidebar = QFrame()
         sidebar.setObjectName("rightOpsSidebar")
         sidebar.setFixedWidth(225)
@@ -620,11 +620,11 @@ class PartitionManagerPage(QWidget):
         hdr.addWidget(self.partition_label_sidebar, 1)
         sl.addLayout(hdr)
 
-        # Health + Temperature telemetry chips (EaseUS right panel signature)
+        # Health + Temperature telemetry chips (Drive Health & Temp)
         chips_row = QHBoxLayout()
         chips_row.setSpacing(8)
-        self.health_chip = EaseusTelemetryChip("warning", "Caution", "#f59e0b", 0.50)
-        self.temp_chip = EaseusTelemetryChip("thermometer", "41°C", "#2d7fea", 0.45)
+        self.health_chip = DiskManTelemetryChip("warning", "Caution", "#f59e0b", 0.50)
+        self.temp_chip = DiskManTelemetryChip("thermometer", "41°C", "#2d7fea", 0.45)
         self.health_chip.clicked.connect(self.telemetryClicked.emit)
         self.temp_chip.clicked.connect(self.telemetryClicked.emit)
         chips_row.addWidget(self.health_chip, 1)
@@ -781,7 +781,7 @@ class PartitionManagerPage(QWidget):
         return sidebar
 
     def load_disks(self):
-        """Load and display all physical disks in EaseUS card & table views."""
+        """Load and display all physical disks in DiskMan card & table views."""
         self.update_status("Loading disk information...")
         self.refresh_btn.setEnabled(False)
 
@@ -800,7 +800,7 @@ class PartitionManagerPage(QWidget):
                 return
 
             for idx, disk in enumerate(disks):
-                card = EaseusDiskCard(disk, idx)
+                card = DiskManDiskCard(disk, idx)
                 card.diskSelected.connect(self.on_disk_selected)
                 card.partitionSelected.connect(self.on_partition_selected_with_meta)
                 self.scroll_layout.insertWidget(self.scroll_layout.count() - 1, card)
@@ -808,7 +808,7 @@ class PartitionManagerPage(QWidget):
 
             self._populate_list_table(disks)
 
-            # Default select Disk 0 just like EaseUS screenshot
+            # Default select Disk 0 for immediate inspection
             first_disk = disks[0]
             self.on_disk_selected(first_disk.device)
             self.update_status(f"Loaded {len(disks)} disk(s).")
@@ -1368,7 +1368,7 @@ class PartitionManagerPage(QWidget):
 
 
 class PerformancePage(QWidget):
-    """EaseUS-styled Performance Monitoring & S.M.A.R.T. Health Page."""
+    """DiskMan Performance Monitoring & S.M.A.R.T. Health Page."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1671,7 +1671,7 @@ class PerformancePage(QWidget):
 
 
 class TasksPage(QWidget):
-    """EaseUS-styled Pending Tasks & Operation History Log Page."""
+    """DiskMan Pending Tasks & Operation History Log Page."""
 
     executeRequested = pyqtSignal()
     removeRequested = pyqtSignal(object)
@@ -1896,7 +1896,7 @@ class TasksPage(QWidget):
 
 
 class SettingsPage(QWidget):
-    """EaseUS-styled Settings page backed by SettingsService."""
+    """DiskMan Settings page backed by SettingsService."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2206,7 +2206,7 @@ class SettingsPage(QWidget):
 
 
 class DiskConverterPage(QWidget):
-    """EaseUS-styled Disk Converter page."""
+    """DiskMan Disk Converter page."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2327,7 +2327,7 @@ class DiskConverterPage(QWidget):
         dev = self.disk_combo.currentData()
         for idx, disk in enumerate(self._disks):
             if disk.device == dev:
-                card = EaseusDiskCard(disk, idx)
+                card = DiskManDiskCard(disk, idx)
                 card.set_selection(True)
                 self.target_preview_layout.addWidget(card)
                 break
@@ -2428,7 +2428,7 @@ class DiskConverterPage(QWidget):
 
 
 class ToolkitPage(QWidget):
-    """EaseUS-styled Toolkit page with categorized utility cards."""
+    """DiskMan Toolkit page with categorized utility cards."""
     toolLaunched = pyqtSignal(str)
 
     def __init__(self, parent=None):
@@ -2542,7 +2542,7 @@ class ToolkitPage(QWidget):
 
 
 class MainWindow(QMainWindow):
-    """Frameless EaseUS Partition Master style main application window."""
+    """Frameless DiskMan Partition Manager style main application window."""
 
     def __init__(self, safe_mode: bool = False, debug_mode: bool = False):
         super().__init__()
@@ -2629,11 +2629,11 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.stacked_widget, 1)
         outer_layout.addLayout(main_layout, 1)
 
-        # Default active page: Partition Manager (matching EaseUS screenshot!)
+        # Default active page: Partition Manager (DiskMan Partition Manager view)
         self.change_page(1, self.partition_btn)
 
     def _create_title_bar(self):
-        """EaseUS-style crisp white frameless header bar."""
+        """DiskMan crisp white frameless header bar."""
         bar = QFrame()
         bar.setObjectName("topTitleBar")
         bar.setFixedHeight(44)
@@ -2669,7 +2669,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(edition_badge)
         layout.addStretch()
 
-        # Dynamic EaseUS pill (Safe Mode indicator / Execute Tasks button)
+        # Dynamic DiskMan pill (Safe Mode indicator / Execute Tasks button)
         self.header_pill_btn = QPushButton("Safe Mode" if self.safe_mode else "Ready")
         self.header_pill_btn.setFixedHeight(24)
         self.header_pill_btn.setCursor(Qt.PointingHandCursor)
@@ -2743,7 +2743,7 @@ class MainWindow(QMainWindow):
         return bar
 
     def create_sidebar(self):
-        """EaseUS-style cool-gray left navigation sidebar."""
+        """DiskMan cool-gray left navigation sidebar."""
         sidebar = QWidget()
         sidebar.setObjectName("leftSidebar")
         sidebar.setFixedWidth(190)

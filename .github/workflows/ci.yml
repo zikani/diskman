@@ -1,0 +1,115 @@
+name: DiskMan CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-test:
+    name: Linux (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ "3.10", "3.11", "3.12" ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install system Qt and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libxkbcommon-x11-0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-xinerama0 \
+            libxcb-shape0 \
+            libegl1 \
+            libgl1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check Python modules
+        run: |
+          python -m py_compile \
+            main.py \
+            setup.py \
+            assets_generator.py \
+            create_icon.py \
+            ui/main_window.py \
+            ui/disk_utils.py \
+            ui/widgets/__init__.py \
+            ui/widgets/dialogs.py \
+            ui/widgets/diskman_pages.py \
+            core/disk_store.py \
+            core/operation_service.py \
+            core/partition_manager_service.py \
+            core/performance_service.py \
+            core/settings_service.py \
+            core/toolkit/toolkit_service.py
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Run headless PyQt5 UI smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+          DISKMAN_SAFE_MODE: "1"
+        run: |
+          python - <<'PY'
+          import sys
+          from PyQt5.QtWidgets import QApplication
+          from ui.main_window import MainWindow
+
+          app = QApplication(sys.argv)
+          win = MainWindow(safe_mode=True)
+          win.show()
+          app.processEvents()
+          assert win.partition_page is not None
+          win.close()
+          print("DiskMan headless UI smoke test passed.")
+          PY
+
+  windows-test:
+    name: Windows (3.11)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v
