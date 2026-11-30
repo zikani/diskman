@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in DiskMan
+title: "[Bug]: "
+labels: [ "bug", "triage" ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **DiskMan**. Please check [docs/ISSUES.md](../../docs/ISSUES.md) before opening a duplicate report.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - Windows
+        - macOS
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: mode
+    attributes:
+      label: Execution Mode
+      options:
+        - label: Running with `--safe` flag
+        - label: Running with `--debug` flag
+        - label: Running with elevated administrator / root privileges
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch `python main.py --debug --safe`
+        2. Select Disk ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Tracebacks
+      render: shell

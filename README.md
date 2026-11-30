@@ -80,6 +80,11 @@ python main.py --debug --safe
 ```text
 diskman/
 ├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.yml          # Bug report form
+│   │   ├── feature_request.yml     # Feature / backend operation proposal form
+│   │   ├── tech_debt.yml           # Tech debt & cleanup form
+│   │   └── config.yml              # Issue chooser & guidelines links
 │   └── workflows/
 │       ├── ci.yml                  # Cross-platform lint, unit tests & headless UI smoke CI
 │       └── release.yml             # Automated Linux & Windows standalone build releases
@@ -96,23 +101,40 @@ diskman/
 │       ├── disk_ops/               # Clone, Convert, Rebuild MBR, Surface Test, Wipe Disk
 │       └── partition_ops/          # Create, Delete, Resize, Format, Merge, Recover, etc.
 ├── docs/
-│   └── ARCHITECTURE.md             # Developer architecture & extension guide
+│   ├── ARCHITECTURE.md             # Developer architecture & extension guide
+│   ├── GUIDELINES.md               # UI, backend operation, cross-platform & testing rules
+│   └── ISSUES.md                   # Tracked backlog: gaps, bugs & technical debt
 ├── ui/
 │   ├── main_window.py              # Frameless MainWindow & workspace navigation
 │   ├── disk_utils.py               # DiskManager cross-platform data adapter
-│   ├── icons/                      # Vector SVG asset set & generated UI icons
+│   ├── icons/                      # Vector SVG asset set & UI icons
 │   └── widgets/
 │       ├── diskman_pages.py        # DiskManDiskCard, Discovery, Clone, Recovery & Media pages
 │       └── dialogs.py              # Frameless DiskManStyledDialog modals & progress dialogs
 ├── tests/
 │   ├── test_disk.py                # Disk discovery & WMI adapter unit tests
 │   └── test_disk_manager.py        # Operation validation, queue & safe-mode tests
+├── CONTRIBUTING.md                 # Developer setup, safety rules & PR checklist
 ├── main.py                         # CLI bootstrap, privilege check & app entry point
 ├── requirements.txt                # Platform-aware Python dependencies
 └── setup.py                        # Package configuration & console entry point
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details on adding operations, toolkit modules, or custom frameless UI dialogs.
+---
+
+## Documentation & Guidelines
+
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Development setup, safety practices (`--safe`), PR checklist, and commit/verification standards.
+- **[docs/GUIDELINES.md](docs/GUIDELINES.md)** — Frameless UI rules, `hex_to_rgba()` QSS conventions, `BaseOperation` contract, and cross-platform storage guidelines.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Layered architecture overview, async `QThread` progress flow, and adding new operations.
+- **[docs/ISSUES.md](docs/ISSUES.md)** — Audit-backed engineering backlog (`ISSUE-001` through `ISSUE-016`) detailing current limitations, bugs, and tech debt.
+
+---
+
+## Known Limitations & Tracked Issues
+
+- **Cross-Platform Execution Boundaries:** Native partition/disk commands (`diskpart`, `format`) target Windows with administrator privileges; on Linux and macOS, DiskMan operates over host volume inspection plus persistent sparse-image virtual disks (`~/.DiskMan/`) while real block-device execution is tracked in `ISSUE-001`.
+- **Settings & Hardware Telemetry:** Several settings toggles, Linux S.M.A.R.T. metrics (`smartctl`), and non-destructive cluster/MBR-logical conversions are still tracked for full implementation in [docs/ISSUES.md](docs/ISSUES.md).
 
 ---
 
@@ -132,18 +154,19 @@ python -m py_compile main.py ui/main_window.py ui/disk_utils.py ui/widgets/dialo
 
 ---
 
-## GitHub Workflows
+## GitHub Workflows & Issue Templates
 
-DiskMan includes two automated GitHub Actions workflows in `.github/workflows/`:
+DiskMan includes automated GitHub Actions workflows and structured issue templates under `.github/`:
 
 - **`ci.yml` (Continuous Integration):** Runs on every push and pull request across Ubuntu (`Python 3.10`, `3.11`, `3.12`) and Windows (`Python 3.11`). Executes syntax compilation, unit tests, and an offscreen PyQt5 UI smoke test under Xvfb.
 - **`release.yml` (Release Builds):** Triggers on semantic version tags (`v*`) or manual dispatch to build standalone Linux and Windows binaries via PyInstaller and attach them to GitHub Releases.
+- **`.github/ISSUE_TEMPLATE/`:** Structured forms for bug reports, feature/backend proposals, and tech-debt cleanup linked to [docs/ISSUES.md](docs/ISSUES.md).
 
 ---
 
 ## Contributing
 
-Contributions, bug reports, and feature proposals are welcome. Open an issue to discuss changes before submitting a pull request, and make sure the test suite passes locally.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/GUIDELINES.md](docs/GUIDELINES.md), check [docs/ISSUES.md](docs/ISSUES.md) for open work items, and ensure all local tests pass before opening a pull request.
 
 ---
 

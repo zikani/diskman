@@ -1,0 +1,30 @@
+name: Tech Debt & Cleanup
+description: Track refactoring, missing tests, or code hygiene improvements
+title: "[Tech Debt]: "
+labels: [ "tech-debt" ]
+body:
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected Files & Modules
+      placeholder: "e.g., ui/widgets/disk_pages.py, tests/"
+    validations:
+      required: true
+
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why should this be addressed?
+      description: Explain maintainability, reliability, or test coverage impact.
+    validations:
+      required: true
+
+  - type: textarea
+    id: criteria
+    attributes:
+      label: Completion Checklist
+      placeholder: |
+        - [ ] Code updated cleanly per docs/GUIDELINES.md
+        - [ ] Unit tests pass (`python -m unittest discover -s tests -v`)
+    validations:
+      required: true

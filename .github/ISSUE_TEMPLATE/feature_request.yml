@@ -1,0 +1,33 @@
+name: Feature or Backend Implementation
+description: Propose a new feature or implement a platform disk operation
+title: "[Feature]: "
+labels: [ "enhancement" ]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Feature / Gap Summary
+      description: Reference any related ID in docs/ISSUES.md if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Acceptance Criteria
+      description: Describe UI behavior (frameless DiskManStyledDialog), backend operation contract, and safety guards.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component Area
+      options:
+        - Core Operations (core/operations/)
+        - Toolkit Service (core/toolkit/)
+        - Disk Store & Telemetry (core/disk_store.py, ui/disk_utils.py)
+        - UI Pages & Frameless Dialogs (ui/)
+        - CI/CD & Packaging (.github/)
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Engineering Backlog & Known Issues
+    url: https://github.com/zikani/diskman/blob/main/docs/ISSUES.md
+    about: Review verified feature gaps, bugs, and tech debt already tracked in docs/ISSUES.md
+  - name: Contributing Guidelines
+    url: https://github.com/zikani/diskman/blob/main/CONTRIBUTING.md
+    about: Read coding standards, safety rules, and testing requirements before submitting changes
