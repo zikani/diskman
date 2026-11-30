@@ -27,12 +27,14 @@ class BaseOperation(ABC):
     def __init__(self, **kwargs):
         self.status = OperationStatus.PENDING
         self.progress = 0.0  # 0.0 to 1.0
+        self.current_step = ""
         self.result = None
         self._is_cancelled = False
         self._callbacks = {
             'progress': [],
             'status_change': [],
-            'completed': []
+            'completed': [],
+            'step': [],
         }
     
     @abstractmethod
@@ -61,6 +63,11 @@ class BaseOperation(ABC):
         """Register progress callback."""
         self._callbacks['progress'].append(callback)
         return self
+
+    def on_step(self, callback):
+        """Register step description callback."""
+        self._callbacks['step'].append(callback)
+        return self
     
     def on_status_change(self, callback):
         """Register status change callback."""
@@ -82,7 +89,10 @@ class BaseOperation(ABC):
     def _run_step(self, progress: float, step_name: str = "", delay: float = 0.0) -> Optional[OperationResult]:
         """Run a single operation step with progress update, optional delay, and cancellation check."""
         if step_name:
+            self.current_step = step_name
             logger.info(step_name)
+            for callback in self._callbacks['step']:
+                callback(step_name)
         self._update_progress(progress)
         if delay > 0:
             time.sleep(delay)

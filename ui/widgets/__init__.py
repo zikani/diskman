@@ -34,6 +34,7 @@ from .dialogs import (
     ExplorePartitionDialog,
     VirtualDiskDialog,
     DiskHealthDialog,
+    ToolkitExecutionDialog,
 )
 
 __all__ = [
@@ -65,4 +66,5 @@ __all__ = [
     'ExplorePartitionDialog',
     'VirtualDiskDialog',
     'DiskHealthDialog',
+    'ToolkitExecutionDialog',
 ]

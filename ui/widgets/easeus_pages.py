@@ -5,10 +5,14 @@ from PyQt5.QtWidgets import (
     QComboBox, QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
     QProgressBar, QCheckBox, QRadioButton, QButtonGroup, QLineEdit, QSizePolicy
 )
-from PyQt5.QtCore import Qt, QSize, QRect, QRectF, QPointF, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QSize, QRect, QRectF, QPointF, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import (
     QPainter, QBrush, QColor, QPen, QFont, QIcon, QPixmap, QPainterPath, QPolygonF
 )
+
+from core.disk_store import DiskStateStore
+from core.operations.partition_ops.recover_partition import RecoverPartitionOperation
+from core.toolkit import ToolkitService
 
 ICONS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "icons", "generated")
 
@@ -561,6 +565,50 @@ class EaseusDiskCard(QFrame):
 
         layout.addLayout(bar_row)
 
+        # Inline real-time operation progress bar (visible during disk/partition actions)
+        self.op_progress_frame = QFrame()
+        self.op_progress_frame.setStyleSheet("""
+            QFrame {
+                background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 5px;
+            }
+        """)
+        opf_l = QVBoxLayout(self.op_progress_frame)
+        opf_l.setContentsMargins(10, 6, 10, 6)
+        opf_l.setSpacing(4)
+
+        opf_hdr = QHBoxLayout()
+        opf_hdr.setSpacing(8)
+        self.op_progress_label = QLabel("Executing operation...")
+        self.op_progress_label.setStyleSheet("font-size: 11px; font-weight: 600; color: #1e40af; border: none; background: transparent;")
+        self.op_pct_label = QLabel("0%")
+        self.op_pct_label.setMinimumWidth(42)
+        self.op_pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.op_pct_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #2d7fea; border: none; background: transparent;")
+        opf_hdr.addWidget(self.op_progress_label, 1)
+        opf_hdr.addWidget(self.op_pct_label)
+        opf_l.addLayout(opf_hdr)
+
+        self.op_progress_bar = QProgressBar()
+        self.op_progress_bar.setRange(0, 100)
+        self.op_progress_bar.setValue(0)
+        self.op_progress_bar.setFixedHeight(7)
+        self.op_progress_bar.setTextVisible(False)
+        self.op_progress_bar.setStyleSheet("""
+            QProgressBar { background: #dbeafe; border-radius: 3px; border: none; }
+            QProgressBar::chunk { background: #2d7fea; border-radius: 3px; }
+        """)
+        opf_l.addWidget(self.op_progress_bar)
+        self.op_progress_frame.setVisible(False)
+        layout.addWidget(self.op_progress_frame)
+
+    def set_active_progress(self, text: str, pct: int, active: bool):
+        self.op_progress_frame.setVisible(bool(active))
+        if active:
+            clamped = max(0, min(100, int(pct)))
+            self.op_progress_label.setText(text or "Executing...")
+            self.op_pct_label.setText(f"{clamped}%")
+            self.op_progress_bar.setValue(clamped)
+
     def _on_block_clicked(self, label: str, part_type: str, part_dict: dict):
         self.partitionSelected.emit(self.disk_info.device, label, part_type, part_dict)
 
@@ -833,16 +881,42 @@ class DiscoveryPage(QWidget):
             self.rec_container.addWidget(row)
 
 
+class _CloneWorker(QThread):
+    progressUpdated = pyqtSignal(int, str)
+    finished = pyqtSignal(dict)
+
+    def __init__(self, disk_manager, mode: str, src_dev: str, dst_dev: str, sector_by_sector: bool):
+        super().__init__()
+        self.disk_manager = disk_manager
+        self.mode = mode
+        self.src_dev = src_dev
+        self.dst_dev = dst_dev
+        self.sector_by_sector = sector_by_sector
+
+    def run(self):
+        svc = ToolkitService(self.disk_manager)
+        def _cb(p, step=""):
+            self.progressUpdated.emit(int(round(max(0.0, min(1.0, p)) * 100)), step or "Cloning sectors...")
+        if self.mode == "Clone OS Disk":
+            res = svc.migrate_os_to_ssd(self.src_dev, self.dst_dev, progress_callback=_cb)
+        else:
+            mode_arg = "sector-by-sector" if self.sector_by_sector else "intelligent"
+            res = svc.clone_disk(self.src_dev, self.dst_dev, mode=mode_arg, progress_callback=_cb)
+        self.finished.emit(res)
+
+
 class DiskClonePage(QWidget):
     """EaseUS Disk Clone & OS Migration page."""
 
     cloneQueued = pyqtSignal(str, str, str, dict)  # mode, source_disk, target_disk, params
+    cloneCompleted = pyqtSignal(str, str, dict)     # src_dev, dst_dev, result
 
     def __init__(self, disk_manager, parent=None):
         super().__init__(parent)
         self.disk_manager = disk_manager
         self._disks = []
         self._mode = "Clone Data Disk"
+        self._clone_worker = None
         self._setup_ui()
         self.refresh_disks()
 
@@ -894,12 +968,15 @@ class DiskClonePage(QWidget):
         cols.addWidget(self.dst_frame, 1)
         root.addLayout(cols, 1)
 
-        # Options card
+        # Options card + inline real-time progress bar
         opts = QFrame()
         opts.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }")
-        ol = QHBoxLayout(opts)
-        ol.setContentsMargins(16, 12, 16, 12)
-        ol.setSpacing(20)
+        opts_outer = QVBoxLayout(opts)
+        opts_outer.setContentsMargins(16, 12, 16, 12)
+        opts_outer.setSpacing(10)
+
+        ol = QHBoxLayout()
+        ol.setSpacing(16)
         self.chk_ssd = QCheckBox("Optimize for SSD (4K Alignment)")
         self.chk_ssd.setChecked(True)
         self.chk_verify = QCheckBox("Verify cloned sectors")
@@ -910,19 +987,65 @@ class DiskClonePage(QWidget):
             ol.addWidget(chk)
         ol.addStretch()
 
-        queue_btn = QPushButton("  Queue Clone Task")
-        queue_btn.setIcon(load_svg_icon("clone_disk", "#ffffff", 16))
-        queue_btn.setFixedHeight(36)
-        queue_btn.setCursor(Qt.PointingHandCursor)
-        queue_btn.setStyleSheet("""
+        self.queue_btn = QPushButton("  Queue Clone Task")
+        self.queue_btn.setIcon(load_svg_icon("tasks", "#2d7fea", 15))
+        self.queue_btn.setFixedHeight(34)
+        self.queue_btn.setCursor(Qt.PointingHandCursor)
+        self.queue_btn.setStyleSheet("""
+            QPushButton {
+                background: #ffffff; color: #2d7fea; border: 1px solid #2d7fea;
+                border-radius: 5px; font-size: 12px; font-weight: bold; padding: 0 14px;
+            }
+            QPushButton:hover { background: #eff6ff; }
+        """)
+        self.queue_btn.clicked.connect(self._on_queue_clone)
+        ol.addWidget(self.queue_btn)
+
+        self.clone_now_btn = QPushButton("  Clone Now")
+        self.clone_now_btn.setIcon(load_svg_icon("clone_disk", "#ffffff", 16))
+        self.clone_now_btn.setFixedHeight(34)
+        self.clone_now_btn.setCursor(Qt.PointingHandCursor)
+        self.clone_now_btn.setStyleSheet("""
             QPushButton {
                 background: #2d7fea; color: white; border: none;
-                border-radius: 5px; font-size: 13px; font-weight: bold; padding: 0 18px;
+                border-radius: 5px; font-size: 12px; font-weight: bold; padding: 0 16px;
             }
             QPushButton:hover { background: #1d6fd8; }
+            QPushButton:disabled { background: #93c5fd; }
         """)
-        queue_btn.clicked.connect(self._on_queue_clone)
-        ol.addWidget(queue_btn)
+        self.clone_now_btn.clicked.connect(self._on_execute_clone_now)
+        ol.addWidget(self.clone_now_btn)
+        opts_outer.addLayout(ol)
+
+        # Live clone progress bar strip
+        self.clone_prog_row = QFrame()
+        self.clone_prog_row.setStyleSheet("border: none; background: transparent;")
+        cpl = QVBoxLayout(self.clone_prog_row)
+        cpl.setContentsMargins(0, 2, 0, 0)
+        cpl.setSpacing(4)
+        cp_top = QHBoxLayout()
+        self.clone_progress_label = QLabel("Ready to clone")
+        self.clone_progress_label.setStyleSheet("font-size: 11px; color: #334155; font-weight: 600; border: none;")
+        self.clone_pct_label = QLabel("0%")
+        self.clone_pct_label.setMinimumWidth(48)
+        self.clone_pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.clone_pct_label.setStyleSheet("font-size: 11px; color: #2d7fea; font-weight: bold; border: none;")
+        cp_top.addWidget(self.clone_progress_label, 1)
+        cp_top.addWidget(self.clone_pct_label)
+        cpl.addLayout(cp_top)
+        self.clone_progress_bar = QProgressBar()
+        self.clone_progress_bar.setRange(0, 100)
+        self.clone_progress_bar.setValue(0)
+        self.clone_progress_bar.setFixedHeight(8)
+        self.clone_progress_bar.setTextVisible(False)
+        self.clone_progress_bar.setStyleSheet("""
+            QProgressBar { background: #e2e8f0; border-radius: 4px; border: none; }
+            QProgressBar::chunk { background: #2d7fea; border-radius: 4px; }
+        """)
+        cpl.addWidget(self.clone_progress_bar)
+        self.clone_prog_row.setVisible(False)
+        opts_outer.addWidget(self.clone_prog_row)
+
         root.addWidget(opts)
 
     def _build_disk_selector_panel(self, heading: str):
@@ -1008,6 +1131,65 @@ class DiskClonePage(QWidget):
             },
         )
 
+    def _on_execute_clone_now(self):
+        src_dev = self.src_combo.currentData()
+        dst_dev = self.dst_combo.currentData()
+        if not src_dev or not dst_dev or src_dev == dst_dev:
+            self.clone_prog_row.setVisible(True)
+            self.clone_progress_label.setText("Select different Source and Target disks before cloning.")
+            self.clone_pct_label.setText("")
+            return
+        self.clone_now_btn.setEnabled(False)
+        self.queue_btn.setEnabled(False)
+        self.clone_prog_row.setVisible(True)
+        self.clone_progress_bar.setValue(0)
+        self.clone_pct_label.setText("0%")
+        self.clone_progress_label.setText(f"Starting {self._mode} ({src_dev} -> {dst_dev})...")
+
+        self._clone_worker = _CloneWorker(
+            self.disk_manager, self._mode, src_dev, dst_dev, self.chk_sector.isChecked()
+        )
+        self._clone_worker.progressUpdated.connect(self._on_clone_progress)
+        self._clone_worker.finished.connect(lambda res, s=src_dev, d=dst_dev: self._on_clone_finished(s, d, res))
+        self._clone_worker.start()
+
+    def _on_clone_progress(self, pct: int, step: str):
+        self.clone_progress_bar.setValue(pct)
+        self.clone_pct_label.setText(f"{pct}%")
+        if step:
+            self.clone_progress_label.setText(step)
+
+    def _on_clone_finished(self, src_dev: str, dst_dev: str, result: dict):
+        self.clone_now_btn.setEnabled(True)
+        self.queue_btn.setEnabled(True)
+        self.clone_progress_bar.setValue(100 if result.get("success") else 0)
+        self.clone_pct_label.setText("100%" if result.get("success") else "Failed")
+        self.clone_progress_label.setText(result.get("message", "Clone completed."))
+        self.refresh_disks()
+        self.cloneCompleted.emit(src_dev, dst_dev, result)
+
+
+class _RecoveryScanWorker(QThread):
+    progressUpdated = pyqtSignal(int, str)
+    finished = pyqtSignal(str, list, str)
+
+    def __init__(self, disk_dev: str, scan_type: str):
+        super().__init__()
+        self.disk_dev = disk_dev
+        self.scan_type = scan_type
+
+    def run(self):
+        op = RecoverPartitionOperation(self.disk_dev, scan_type=self.scan_type)
+        op.on_progress(
+            lambda p: self.progressUpdated.emit(
+                int(round(max(0.0, min(1.0, p)) * 100)),
+                getattr(op, "current_step", "Scanning sectors..."),
+            )
+        )
+        res = op.execute()
+        entries = DiskStateStore.get_instance().get_deleted_partitions(self.disk_dev)
+        self.finished.emit(self.disk_dev, entries, res.message)
+
 
 class PartitionRecoveryPage(QWidget):
     """EaseUS Partition Recovery wizard page."""
@@ -1018,9 +1200,7 @@ class PartitionRecoveryPage(QWidget):
         super().__init__(parent)
         self.disk_manager = disk_manager
         self._disks = []
-        self._scan_timer = QTimer(self)
-        self._scan_timer.timeout.connect(self._advance_scan)
-        self._scan_pct = 0
+        self._scan_worker = None
         self._setup_ui()
         self.refresh_disks()
 
@@ -1153,29 +1333,37 @@ class PartitionRecoveryPage(QWidget):
                 break
 
     def _start_scan(self):
-        self._scan_pct = 0
+        disk_dev = self.disk_combo.currentData()
+        if not disk_dev:
+            return
         self.progress.setValue(0)
         self.table.setRowCount(0)
         self.recover_btn.setEnabled(False)
         self.scan_btn.setEnabled(False)
+        scan_type = "full" if "Deep" in self.mode_combo.currentText() else "quick"
         self.status_lbl.setText(f"Scanning {self.disk_combo.currentText()} ({self.mode_combo.currentText()})...")
-        self._scan_timer.start(45)
 
-    def _advance_scan(self):
-        self._scan_pct += 10
-        self.progress.setValue(min(100, self._scan_pct))
-        if self._scan_pct >= 100:
-            self._scan_timer.stop()
-            self.scan_btn.setEnabled(True)
-            self._populate_found_partitions()
+        self._scan_worker = _RecoveryScanWorker(disk_dev, scan_type)
+        self._scan_worker.progressUpdated.connect(self._on_scan_progress)
+        self._scan_worker.finished.connect(self._on_scan_finished)
+        self._scan_worker.start()
 
-    def _populate_found_partitions(self):
-        candidates = [
-            ("Lost Data Volume", "NTFS", "48.50 GB", "Excellent (100%)"),
-            ("Previous Backup", "EXT4", "16.00 GB", "Good (94%)"),
-        ]
-        self.table.setRowCount(len(candidates))
-        for r, (lbl, fs, sz, rec) in enumerate(candidates):
+    def _on_scan_progress(self, pct: int, step: str):
+        self.progress.setValue(max(0, min(100, pct)))
+        if step:
+            self.status_lbl.setText(f"{step} ({pct}%)")
+
+    def _on_scan_finished(self, disk_dev: str, deleted_entries: list, msg: str):
+        self.progress.setValue(100)
+        self.scan_btn.setEnabled(True)
+        self.table.setRowCount(len(deleted_entries))
+        for r, entry in enumerate(deleted_entries):
+            p = entry.get("partition", {})
+            lbl = f"{p.get('device', 'Part')} — {p.get('label', 'Volume')}"
+            fs = p.get("file_system", "NTFS")
+            sz = format_capacity(p.get("total", 0))
+            rec = "Wiped (Low)" if entry.get("wiped") else "Excellent (100%)"
+
             chk = QTableWidgetItem("✓ Recover")
             chk.setCheckState(Qt.Checked)
             self.table.setItem(r, 0, chk)
@@ -1183,16 +1371,47 @@ class PartitionRecoveryPage(QWidget):
             self.table.setItem(r, 2, QTableWidgetItem(fs))
             self.table.setItem(r, 3, QTableWidgetItem(sz))
             st = QTableWidgetItem(rec)
-            st.setForeground(QColor("#16a34a"))
+            st.setForeground(QColor("#d97706" if entry.get("wiped") else "#16a34a"))
             self.table.setItem(r, 4, st)
-        self.recover_btn.setEnabled(True)
-        self.status_lbl.setText("Scan complete: 2 recoverable partition signature(s) found in unallocated sectors.")
+
+        if deleted_entries:
+            self.recover_btn.setEnabled(True)
+            self.status_lbl.setText(
+                f"Scan complete: {len(deleted_entries)} recoverable partition signature(s) found on {disk_dev}."
+            )
+        else:
+            self.recover_btn.setEnabled(False)
+            self.status_lbl.setText(
+                f"Scan complete: 0 deleted or lost partition signatures found on {disk_dev}."
+            )
 
     def _on_recover(self):
         disk_dev = self.disk_combo.currentData()
         if disk_dev:
             scan_type = "full" if "Deep" in self.mode_combo.currentText() else "quick"
             self.recoverQueued.emit(disk_dev, scan_type)
+
+
+class _BootableBuildWorker(QThread):
+    progressUpdated = pyqtSignal(int, str)
+    finished = pyqtSignal(dict)
+
+    def __init__(self, target: str, env_name: str):
+        super().__init__()
+        self.target = target
+        self.env_name = env_name
+
+    def run(self):
+        svc = ToolkitService(None)
+        res = svc.create_bootable_media(
+            self.target,
+            os_type=self.env_name,
+            progress_callback=lambda p, step="": self.progressUpdated.emit(
+                int(round(max(0.0, min(1.0, p)) * 100)),
+                step or "Building bootable image...",
+            ),
+        )
+        self.finished.emit(res)
 
 
 class BootableMediaPage(QWidget):
@@ -1203,9 +1422,7 @@ class BootableMediaPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._media_type = "Export ISO"
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._pct = 0
+        self._worker = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -1271,7 +1488,7 @@ class BootableMediaPage(QWidget):
         vl.addWidget(self.progress)
 
         bottom = QHBoxLayout()
-        self.status_lbl = QLabel("Ready to create rescue media (simulated in safe mode).")
+        self.status_lbl = QLabel("Ready to build bootable rescue image.")
         self.status_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
         bottom.addWidget(self.status_lbl, 1)
 
@@ -1308,18 +1525,25 @@ class BootableMediaPage(QWidget):
             card.set_selected(mtype == self._media_type)
 
     def _start_build(self):
-        self._pct = 0
         self.progress.setValue(0)
         self.create_btn.setEnabled(False)
-        self.status_lbl.setText(f"Building {self.env_combo.currentText()} image...")
-        self._timer.start(60)
+        target = self.target_input.text().strip() or "/tmp/diskman-rescue.iso"
+        env_name = self.env_combo.currentText()
+        self.status_lbl.setText(f"Building {env_name} image...")
 
-    def _tick(self):
-        self._pct += 10
-        self.progress.setValue(min(100, self._pct))
-        if self._pct >= 100:
-            self._timer.stop()
-            self.create_btn.setEnabled(True)
-            target = self.target_input.text().strip()
-            self.status_lbl.setText(f"Bootable media created at {target} (simulated).")
-            self.mediaAction.emit(self._media_type, target)
+        self._worker = _BootableBuildWorker(target, env_name)
+        self._worker.progressUpdated.connect(self._on_build_progress)
+        self._worker.finished.connect(self._on_build_finished)
+        self._worker.start()
+
+    def _on_build_progress(self, pct: int, step: str):
+        self.progress.setValue(max(0, min(100, pct)))
+        if step:
+            self.status_lbl.setText(f"{step} ({pct}%)")
+
+    def _on_build_finished(self, result: dict):
+        self.create_btn.setEnabled(True)
+        self.progress.setValue(100 if result.get("success") else 0)
+        out_path = result.get("data", {}).get("output_path") or self.target_input.text().strip()
+        self.status_lbl.setText(result.get("message", f"Bootable media created at {out_path}."))
+        self.mediaAction.emit(self._media_type, out_path)

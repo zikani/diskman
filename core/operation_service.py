@@ -6,6 +6,7 @@ import time
 import uuid
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .disk_store import DiskStateStore
 from .models import FileSystem
 from .operations.disk_ops import (
     CloneDiskOperation,
@@ -92,6 +93,7 @@ class OperationService:
         progress_callback: Optional[Callable[[str, float], None]] = None
     ) -> List[dict]:
         results = []
+        store = DiskStateStore.get_instance()
         for index, queued in enumerate(queued_ops, start=1):
             started_at = time.time()
             queued.status = "running"
@@ -149,15 +151,27 @@ class OperationService:
                 if status_callback:
                     status_callback(result["message"], True)
                 continue
-            operation.on_progress(
-                lambda progress, summary=queued.summary(): (
-                    progress_callback(summary, progress)
-                    if progress_callback else None
-                )
-            )
+
+            def _on_prog(progress, q=queued, op=operation):
+                if progress_callback:
+                    label = f"{q.action}: {op.current_step}" if getattr(op, "current_step", "") else q.summary()
+                    progress_callback(label, progress)
+
+            operation.on_progress(_on_prog)
             self._active_operation = operation
             operation_result = operation.execute()
             self._active_operation = None
+
+            mutated = False
+            if operation_result.success and not self.safe_mode:
+                mutated = bool(store.apply_operation_mutation(
+                    queued.action,
+                    queued.disk_id,
+                    queued.partition_id,
+                    queued.params or {},
+                    operation_result.data or {},
+                ))
+
             ended_at = time.time()
             result = {
                 "operation_id": queued.operation_id,
@@ -168,6 +182,8 @@ class OperationService:
                 "started_at": started_at,
                 "ended_at": ended_at,
                 "duration_ms": int((ended_at - started_at) * 1000),
+                "data": operation_result.data or {},
+                "mutated": mutated,
             }
             queued.status = result["status"]
             results.append(result)

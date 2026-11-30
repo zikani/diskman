@@ -99,7 +99,7 @@ function startDesktopStack() {
 
     const launchApp = () => {
       if (shuttingDown) return;
-      const appProc = spawnProc('python3', ['main.py', '--safe'], {
+      const appProc = spawnProc('python3', ['main.py'], {
         env: displayEnv,
         cwd: __dirname,
       });

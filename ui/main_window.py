@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QStatusBar, QProgressBar, QDialog, QRadioButton,
     QButtonGroup, QGridLayout, QFileDialog
 )
-from PyQt5.QtCore import Qt, QSize, QRect, QTimer, pyqtSignal, QCoreApplication, QT_VERSION_STR, PYQT_VERSION_STR
+from PyQt5.QtCore import Qt, QSize, QRect, QTimer, QThread, pyqtSignal, QCoreApplication, QT_VERSION_STR, PYQT_VERSION_STR
 from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QFont, QFontMetrics, QIcon, QPixmap
 
 from core.toolkit import ToolkitService
@@ -53,6 +53,7 @@ from .widgets import (
     ExplorePartitionDialog,
     VirtualDiskDialog,
     DiskHealthDialog,
+    ToolkitExecutionDialog,
 )
 from .widgets.easeus_pages import (
     load_svg_icon,
@@ -65,6 +66,26 @@ from .widgets.easeus_pages import (
     PartitionRecoveryPage,
     BootableMediaPage,
 )
+
+
+class _OperationWorker(QThread):
+    """Runs queued disk & partition operations off the GUI thread with live progress callbacks."""
+
+    statusUpdated = pyqtSignal(str, bool)
+    progressUpdated = pyqtSignal(str, float)
+    finished = pyqtSignal(list, list)
+
+    def __init__(self, partition_service: PartitionManagerService):
+        super().__init__()
+        self.partition_service = partition_service
+
+    def run(self):
+        queued_snapshot = list(self.partition_service.get_pending_operations())
+        results = self.partition_service.apply_operations(
+            status_callback=lambda msg, err: self.statusUpdated.emit(str(msg), bool(err)),
+            progress_callback=lambda summary, prog: self.progressUpdated.emit(str(summary), float(prog)),
+        )
+        self.finished.emit(queued_snapshot, results)
 
 
 class SidebarButton(QPushButton):
@@ -256,6 +277,7 @@ class PartitionManagerPage(QWidget):
     partitionSelected = pyqtSignal(str, str, str)
     queueChanged = pyqtSignal(int)
     telemetryClicked = pyqtSignal()
+    operationsCompleted = pyqtSignal()
 
     def __init__(self, safe_mode: bool = False, debug_mode: bool = False, parent=None):
         super().__init__(parent)
@@ -276,6 +298,8 @@ class PartitionManagerPage(QWidget):
         self._props_collapsed = False
         self.redo_operations = []
         self._tasks_listener = None
+        self._op_worker = None
+        self._active_target_disks = set()
 
         self.setup_ui()
         QTimer.singleShot(60, self.load_disks)
@@ -427,25 +451,35 @@ class PartitionManagerPage(QWidget):
         props_v.addWidget(self.props_body)
         center_layout.addWidget(self.props_container)
 
-        # Pending Execution Strip (appears cleanly when tasks are queued)
+        # Pending Execution Strip with live progress bar (appears when queued or executing)
         self.pending_bar = QFrame()
         self.pending_bar.setStyleSheet("""
             QFrame {
                 background: #f0f7ff; border: 1px solid #bfdbfe; border-radius: 6px;
             }
         """)
-        pb = QHBoxLayout(self.pending_bar)
-        pb.setContentsMargins(12, 6, 12, 6)
+        pb_outer = QVBoxLayout(self.pending_bar)
+        pb_outer.setContentsMargins(12, 7, 12, 7)
+        pb_outer.setSpacing(5)
+
+        pb = QHBoxLayout()
         pb.setSpacing(8)
         self.pending_label = QLabel("0 pending operation(s)")
         self.pending_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #1e40af; border: none;")
-        pb.addWidget(self.pending_label)
-        pb.addStretch()
+        pb.addWidget(self.pending_label, 1)
+
+        self.pending_pct_label = QLabel("")
+        self.pending_pct_label.setMinimumWidth(42)
+        self.pending_pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.pending_pct_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #2d7fea; border: none;")
+        self.pending_pct_label.setVisible(False)
+        pb.addWidget(self.pending_pct_label)
 
         self.quick_undo_btn = QPushButton("Undo")
         self.quick_redo_btn = QPushButton("Redo")
+        self.cancel_exec_btn = QPushButton("Cancel")
         self.apply_btn = QPushButton("Execute Task")
-        for b in (self.quick_undo_btn, self.quick_redo_btn):
+        for b in (self.quick_undo_btn, self.quick_redo_btn, self.cancel_exec_btn):
             b.setFixedHeight(28)
             b.setCursor(Qt.PointingHandCursor)
             b.setStyleSheet("""
@@ -456,6 +490,14 @@ class PartitionManagerPage(QWidget):
                 QPushButton:hover { background: #f8fafc; }
                 QPushButton:disabled { color: #cbd5e1; }
             """)
+        self.cancel_exec_btn.setStyleSheet("""
+            QPushButton {
+                background: #fff1f2; color: #dc2626; border: 1px solid #fecdd3;
+                border-radius: 4px; font-size: 11px; font-weight: 600; padding: 0 10px;
+            }
+            QPushButton:hover { background: #ffe4e6; }
+        """)
+        self.cancel_exec_btn.setVisible(False)
         self.apply_btn.setFixedHeight(28)
         self.apply_btn.setCursor(Qt.PointingHandCursor)
         self.apply_btn.setStyleSheet("""
@@ -468,10 +510,26 @@ class PartitionManagerPage(QWidget):
         """)
         self.quick_undo_btn.clicked.connect(self.undo_last_operation)
         self.quick_redo_btn.clicked.connect(self.redo_last_operation)
+        self.cancel_exec_btn.clicked.connect(self._cancel_running_operations)
         self.apply_btn.clicked.connect(self.confirm_and_apply_operations)
         pb.addWidget(self.quick_undo_btn)
         pb.addWidget(self.quick_redo_btn)
+        pb.addWidget(self.cancel_exec_btn)
         pb.addWidget(self.apply_btn)
+        pb_outer.addLayout(pb)
+
+        self.pending_progress_bar = QProgressBar()
+        self.pending_progress_bar.setRange(0, 100)
+        self.pending_progress_bar.setValue(0)
+        self.pending_progress_bar.setFixedHeight(7)
+        self.pending_progress_bar.setTextVisible(False)
+        self.pending_progress_bar.setVisible(False)
+        self.pending_progress_bar.setStyleSheet("""
+            QProgressBar { background: #dbeafe; border-radius: 3px; border: none; }
+            QProgressBar::chunk { background: #2d7fea; border-radius: 3px; }
+        """)
+        pb_outer.addWidget(self.pending_progress_bar)
+
         self.pending_bar.setVisible(False)
         center_layout.addWidget(self.pending_bar)
 
@@ -663,6 +721,47 @@ class PartitionManagerPage(QWidget):
         ops_vbox.addStretch()
         ops_scroll.setWidget(ops_container)
         sl.addWidget(ops_scroll, 1)
+
+        # Real-time operation progress panel inside right contextual sidebar
+        self.sidebar_progress_card = QFrame()
+        self.sidebar_progress_card.setStyleSheet("""
+            QFrame {
+                background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px;
+            }
+        """)
+        sp_l = QVBoxLayout(self.sidebar_progress_card)
+        sp_l.setContentsMargins(10, 8, 10, 8)
+        sp_l.setSpacing(5)
+
+        sp_hdr = QHBoxLayout()
+        self.sidebar_prog_title = QLabel("Executing...")
+        self.sidebar_prog_title.setStyleSheet("font-size: 11px; font-weight: bold; color: #1e40af; border: none; background: transparent;")
+        self.sidebar_prog_pct = QLabel("0%")
+        self.sidebar_prog_pct.setMinimumWidth(42)
+        self.sidebar_prog_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.sidebar_prog_pct.setStyleSheet("font-size: 11px; font-weight: bold; color: #2d7fea; border: none; background: transparent;")
+        sp_hdr.addWidget(self.sidebar_prog_title, 1)
+        sp_hdr.addWidget(self.sidebar_prog_pct)
+        sp_l.addLayout(sp_hdr)
+
+        self.sidebar_prog_bar = QProgressBar()
+        self.sidebar_prog_bar.setRange(0, 100)
+        self.sidebar_prog_bar.setValue(0)
+        self.sidebar_prog_bar.setFixedHeight(8)
+        self.sidebar_prog_bar.setTextVisible(False)
+        self.sidebar_prog_bar.setStyleSheet("""
+            QProgressBar { background: #dbeafe; border-radius: 4px; border: none; }
+            QProgressBar::chunk { background: #2d7fea; border-radius: 4px; }
+        """)
+        sp_l.addWidget(self.sidebar_prog_bar)
+
+        self.sidebar_prog_step = QLabel("Preparing...")
+        self.sidebar_prog_step.setWordWrap(True)
+        self.sidebar_prog_step.setStyleSheet("font-size: 10px; color: #475569; border: none; background: transparent;")
+        sp_l.addWidget(self.sidebar_prog_step)
+
+        self.sidebar_progress_card.setVisible(False)
+        sl.addWidget(self.sidebar_progress_card)
 
         # Quick Execute button at bottom of right panel
         self.quick_apply_btn = QPushButton("Execute 0 Task(s)")
@@ -1052,6 +1151,7 @@ class PartitionManagerPage(QWidget):
                 self,
                 target_name=self.selected_partition_label,
                 total_bytes=target_bytes,
+                disk_id=self.selected_disk_device,
             ).get_values()
         if operation_name in {"Wipe Disk", "Delete All"}:
             return WipeDiskDialog(self).get_values()
@@ -1062,15 +1162,21 @@ class PartitionManagerPage(QWidget):
         return {}
 
     def update_apply_button_state(self):
+        running = bool(self._op_worker is not None and self._op_worker.isRunning())
         count = self.partition_service.get_pending_operations_count()
-        self.pending_bar.setVisible(count > 0)
-        self.pending_label.setText(f"{count} pending operation(s) ready to execute")
-        self.apply_btn.setEnabled(count > 0)
+        self.pending_bar.setVisible(count > 0 or running)
+        if not running:
+            self.pending_label.setText(f"{count} pending operation(s) ready to execute")
+            self.pending_pct_label.setVisible(False)
+            self.pending_progress_bar.setVisible(False)
+            self.cancel_exec_btn.setVisible(False)
+            self.sidebar_progress_card.setVisible(False)
+        self.apply_btn.setEnabled(count > 0 and not running)
         self.apply_btn.setText(f"Execute {count} Task(s)" if count > 0 else "Execute Task")
-        self.quick_apply_btn.setVisible(count > 0)
+        self.quick_apply_btn.setVisible(count > 0 and not running)
         self.quick_apply_btn.setText(f"Execute {count} Task(s)")
-        self.quick_undo_btn.setEnabled(count > 0)
-        self.quick_redo_btn.setEnabled(bool(self.redo_operations))
+        self.quick_undo_btn.setEnabled(count > 0 and not running)
+        self.quick_redo_btn.setEnabled(bool(self.redo_operations) and not running)
         self.queueChanged.emit(count)
 
     def set_tasks_listener(self, listener):
@@ -1142,17 +1248,72 @@ class PartitionManagerPage(QWidget):
             self.update_status("Operations cancelled by user.")
 
     def apply_operations(self):
-        self.update_status("Applying operations...", error=False)
-        QCoreApplication.processEvents()
+        if self._op_worker is not None and self._op_worker.isRunning():
+            return
         queued_operations = list(self.partition_service.get_pending_operations())
-        queued_count = len(queued_operations)
-        if self._tasks_listener:
-            self._tasks_listener.set_running_state(None, 0, False)
-        results = self.partition_service.apply_operations(
-            status_callback=self.update_status,
-            progress_callback=self._on_operation_progress
-        )
+        if not queued_operations:
+            return
 
+        self._active_target_disks = {op.disk_id for op in queued_operations if op.disk_id}
+        first_action = queued_operations[0].action
+
+        # Reveal live progress bars in bottom pending bar, right sidebar, and target disk card(s)
+        self.pending_bar.setVisible(True)
+        self.pending_progress_bar.setVisible(True)
+        self.pending_progress_bar.setValue(0)
+        self.pending_pct_label.setVisible(True)
+        self.pending_pct_label.setText("0%")
+        self.cancel_exec_btn.setVisible(True)
+        self.apply_btn.setEnabled(False)
+        self.quick_apply_btn.setVisible(False)
+        self.quick_undo_btn.setEnabled(False)
+        self.quick_redo_btn.setEnabled(False)
+
+        self.sidebar_progress_card.setVisible(True)
+        self.sidebar_prog_title.setText(f"Executing: {first_action}")
+        self.sidebar_prog_pct.setText("0%")
+        self.sidebar_prog_bar.setValue(0)
+        self.sidebar_prog_step.setText("Initializing disk operation...")
+
+        for dev in self._active_target_disks:
+            card = self._disk_cards.get(dev)
+            if card:
+                card.set_active_progress(f"{first_action}...", 0, True)
+
+        self.update_status("Executing disk operations...")
+
+        self._op_worker = _OperationWorker(self.partition_service)
+        self._op_worker.statusUpdated.connect(self.update_status)
+        self._op_worker.progressUpdated.connect(self._on_operation_progress)
+        self._op_worker.finished.connect(self._on_operations_finished)
+        self._op_worker.start()
+
+    def _cancel_running_operations(self):
+        if self.operation_service.cancel_active_operation():
+            self.sidebar_prog_step.setText("Cancelling active operation...")
+            self.pending_label.setText("Cancelling active operation...")
+
+    def _on_operation_progress(self, operation_summary: str, progress: float):
+        pct = max(0, min(100, int(round(progress * 100))))
+        self.pending_progress_bar.setValue(pct)
+        self.pending_pct_label.setText(f"{pct}%")
+        self.pending_label.setText(operation_summary)
+
+        self.sidebar_prog_bar.setValue(pct)
+        self.sidebar_prog_pct.setText(f"{pct}%")
+        self.sidebar_prog_step.setText(operation_summary)
+
+        for dev in self._active_target_disks:
+            card = self._disk_cards.get(dev)
+            if card:
+                card.set_active_progress(operation_summary, pct, True)
+
+        self.update_status(f"{operation_summary}: {pct}%")
+        if self._tasks_listener:
+            self._tasks_listener.set_running_state(operation_summary, pct, True)
+
+    def _on_operations_finished(self, queued_operations: list, results: list):
+        queued_count = len(queued_operations)
         failures = [result for result in results if not result["success"]]
         if failures:
             self.update_status(
@@ -1180,14 +1341,19 @@ class PartitionManagerPage(QWidget):
             self._tasks_listener.set_running_state(None, 0, False)
             self._notify_tasks_queue_changed()
 
+        for dev in self._active_target_disks:
+            card = self._disk_cards.get(dev)
+            if card:
+                card.set_active_progress("", 0, False)
+        self._active_target_disks.clear()
+        self.sidebar_progress_card.setVisible(False)
+        self.pending_progress_bar.setVisible(False)
+        self.pending_pct_label.setVisible(False)
+        self.cancel_exec_btn.setVisible(False)
+
         self.update_apply_button_state()
         self.load_disks()
-
-    def _on_operation_progress(self, operation_summary: str, progress: float):
-        self.update_status(f"{operation_summary}: {int(progress * 100)}%")
-        if self._tasks_listener:
-            self._tasks_listener.set_running_state(operation_summary, int(progress * 100), True)
-        QCoreApplication.processEvents()
+        self.operationsCompleted.emit()
 
     def _notify_tasks_queue_changed(self):
         if self._tasks_listener:
@@ -2020,7 +2186,7 @@ class SettingsPage(QWidget):
         logo.setStyleSheet("font-size: 20px; font-weight: bold; color: #2d7fea; border: none;")
         l1.addWidget(logo)
         for k, v in [
-            ("Edition", "Free Edition (Safe Mode Simulation)"),
+            ("Edition", "Professional Edition" if os.environ.get("DISKMAN_SAFE_MODE") != "1" else "Safe Preview Edition"),
             ("OS", f"{platform.system()} {platform.release()}"),
             ("Python / PyQt5", f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro} / {PYQT_VERSION_STR} (Qt {QT_VERSION_STR})"),
             ("License", "MIT License"),
@@ -2430,8 +2596,10 @@ class MainWindow(QMainWindow):
         self.partition_page.set_tasks_listener(self.tasks_page)
         self.partition_page.queueChanged.connect(self._on_queue_count_changed)
         self.partition_page.telemetryClicked.connect(self._open_disk_health_dialog)
+        self.partition_page.operationsCompleted.connect(self._refresh_all_disk_pages)
         self.discovery_page.navigateRequested.connect(self._navigate_by_name)
         self.disk_clone_page.cloneQueued.connect(self._on_clone_wizard_queued)
+        self.disk_clone_page.cloneCompleted.connect(self._on_direct_clone_completed)
         self.disk_converter_page.set_callbacks(self.queue_conversion, self.preview_conversion)
         self.disk_converter_page.set_disks(self.partition_page.disk_manager.get_physical_disks())
         self.recovery_page.recoverQueued.connect(self._on_recovery_wizard_queued)
@@ -2637,8 +2805,16 @@ class MainWindow(QMainWindow):
             self.discovery_page.reload_summary()
         elif index == 2:
             self.disk_clone_page.refresh_disks()
+        elif index == 3:
+            self.disk_converter_page.set_disks(self.partition_page.disk_manager.get_physical_disks())
         elif index == 4:
             self.recovery_page.refresh_disks()
+
+    def _refresh_all_disk_pages(self):
+        self.discovery_page.reload_summary()
+        self.disk_clone_page.refresh_disks()
+        self.disk_converter_page.set_disks(self.partition_page.disk_manager.get_physical_disks())
+        self.recovery_page.refresh_disks()
 
     def _navigate_by_name(self, name: str):
         for nav_name, page_idx, btn in self._nav_buttons:
@@ -2681,6 +2857,18 @@ class MainWindow(QMainWindow):
         self.partition_page.add_disk_operation(op_name, src_disk, params)
         self._navigate_by_name("Active Tasks")
 
+    def _on_direct_clone_completed(self, src_dev: str, dst_dev: str, result: dict):
+        self.tasks_page.record_history(
+            datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "Disk Clone",
+            f"{src_dev} -> {dst_dev}",
+            "Completed",
+            bool(result.get("success")),
+            str(result.get("message", "")),
+        )
+        self.partition_page.load_disks()
+        self._refresh_all_disk_pages()
+
     def _on_recovery_wizard_queued(self, disk_dev: str, scan_type: str):
         self.partition_page.add_disk_operation("Recover Partition", disk_dev, {"scan_type": scan_type})
         self._navigate_by_name("Active Tasks")
@@ -2690,9 +2878,9 @@ class MainWindow(QMainWindow):
             datetime.now().strftime("%Y-%m-%d %H:%M"),
             f"Bootable Media ({media_type})",
             target,
-            "600 ms",
+            "Completed",
             True,
-            "Created rescue media (simulated)",
+            f"Created rescue image at {target}",
         )
 
     def _open_disk_health_dialog(self):
@@ -2721,19 +2909,22 @@ class MainWindow(QMainWindow):
             self._navigate_by_name("Bootable Media")
             return
 
-        toolkit_to_op = {
-            "Surface Test": "Surface Test",
-            "Rebuild MBR": "Rebuild MBR",
-            "Filesystem Integrity Scan": "Check File System",
-            "Defragment & Optimize": "Defragment",
-            "Secure Erase": "Wipe Disk",
-        }
-        if tool_name in toolkit_to_op:
-            self._navigate_by_name("Partition Manager")
-            self.partition_page.add_pending_operation(toolkit_to_op[tool_name])
-            return
-
-        CustomMessageBox("Toolkit", f"'{tool_name}' completed check (simulated in safe mode).", self).exec_()
+        # Execute interactive Toolkit tools directly via frameless progress modal
+        disks = self.partition_page._disks or self.disk_manager.get_physical_disks()
+        dlg = ToolkitExecutionDialog(tool_name, self.toolkit_service, disks, parent=self)
+        dlg.toolCompleted.connect(
+            lambda t, tid, res: self.tasks_page.record_history(
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                t,
+                tid,
+                "Completed",
+                bool(res.get("success")),
+                str(res.get("message", "")),
+            )
+        )
+        dlg.exec_()
+        self.partition_page.load_disks()
+        self._refresh_all_disk_pages()
 
     def preview_conversion(self, disk_id: str, source_type: str, target_type: str):
         if not disk_id:

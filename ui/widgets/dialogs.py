@@ -1,17 +1,21 @@
 import os
 import math
+import time
+from datetime import datetime
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QStackedWidget,
-    QWidget, QGridLayout, QSizePolicy,
+    QWidget, QGridLayout, QSizePolicy, QProgressBar,
 )
-from PyQt5.QtCore import Qt, QRect, QRectF, QPointF, QTimer, pyqtSignal, QSize
+from PyQt5.QtCore import Qt, QRect, QRectF, QPointF, QTimer, QThread, pyqtSignal, QSize
 from PyQt5.QtGui import (
     QPainter, QPen, QBrush, QColor, QFont, QFontMetrics,
     QLinearGradient, QPainterPath,
 )
 
+from core.operations.disk_ops.surface_test import SurfaceTestOperation
+from core.toolkit import ToolkitService
 from .easeus_pages import load_svg_icon, format_capacity, hex_to_rgba
 
 
@@ -731,7 +735,7 @@ class EaseusStyledDialog(QDialog):
     def _on_help_clicked(self):
         CustomMessageBox(
             "Operation Guide",
-            f"{self.title_label.text()} queues safely without modifying live hardware in Safe Mode until you click Execute Task.",
+            f"{self.title_label.text()} queues changes safely so you can review and execute tasks with live progress.",
             self,
         ).exec_()
 
@@ -1022,7 +1026,7 @@ class DiskHealthDialog(EaseusStyledDialog):
                  performance_service=None, parent=None):
         super().__init__("DiskMan DiskHealth", "", parent, show_help=False,
                          menu_button=True, width=790)
-        self.setMinimumHeight(520)
+        self.setMinimumHeight(570)
         self._disks = disks or []
         self._perf_service = performance_service
 
@@ -1036,7 +1040,7 @@ class DiskHealthDialog(EaseusStyledDialog):
         for idx, d in enumerate(self._disks):
             self.disk_combo.addItem(f"Disk {idx} ({d.model} {d.size_gb:.1f} GB)", d.device)
         if not self._disks:
-            self.disk_combo.addItem("Disk 0 (ST1000LM048-2E7172 931.5 GB)", "Disk0")
+            self.disk_combo.addItem("No physical disks detected", "")
         self.disk_combo.currentIndexChanged.connect(self._refresh_disk_health)
         top_row.addWidget(self.disk_combo, 1)
 
@@ -1115,7 +1119,7 @@ class DiskHealthDialog(EaseusStyledDialog):
         self.meta_box.setStyleSheet("QFrame { background: #f4f6f9; border-radius: 5px; border: none; }")
         self.meta_layout = QVBoxLayout(self.meta_box)
         self.meta_layout.setContentsMargins(12, 10, 12, 10)
-        self.meta_layout.setSpacing(4)
+        self.meta_layout.setSpacing(2)
         left_col.addWidget(self.meta_box, 1)
 
         cols.addLayout(left_col)
@@ -1210,46 +1214,62 @@ class DiskHealthDialog(EaseusStyledDialog):
         self.temp_gauge.percent = min(0.9, max(0.15, temp / 70.0))
         self.temp_gauge.update()
 
-        # Populate left metadata card
+        # Populate left metadata card from real telemetry & S.M.A.R.T. attributes
         while self.meta_layout.count():
             it = self.meta_layout.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
 
+        smart_attrs = []
+        if self._perf_service is not None and disk is not None:
+            try:
+                smart_attrs = self._perf_service.get_smart_data(disk.device) or []
+            except Exception:
+                smart_attrs = []
+
+        smart_by_id = {int(a.get("id", 0)): a for a in smart_attrs if isinstance(a, dict)}
+        power_hrs = smart_by_id.get(9, {}).get("raw", "0")
+        img_kb_raw = smart_by_id.get(12, {}).get("raw", "--")
+        host_writes = f"{int(img_kb_raw) / 1024.0:.1f} MB" if str(img_kb_raw).isdigit() and int(img_kb_raw) > 0 else "0 MB"
+        used_bytes = sum(int(p.get("used", 0) or 0) for p in (disk.partitions if disk else []))
+        used_str = format_capacity(used_bytes)
+
         meta_items = [
-            ("Power On Hours", "21169" if idx == 0 else "4820"),
-            ("Power On Count", "11940" if idx == 0 else "1420"),
-            ("Rotation Rate", "---- (NVMe SSD)" if is_ssd else "5400 RPM"),
-            ("Total Host Writes", "14.2 TB" if is_ssd else "--"),
-            ("Total Host Read", "18.6 TB" if is_ssd else "0 KB"),
+            ("Power On Hours", str(power_hrs)),
+            ("Disk Capacity", f"{disk.size_gb:.2f} GB" if disk else "--"),
+            ("Storage Media", "NVMe / Flash SSD" if is_ssd else "SATA Storage"),
+            ("Image Footprint", host_writes),
+            ("Allocated Data", used_str),
             ("Serial Number", serial),
-            ("Transfer Mode", f"---- | {iface}"),
+            ("Transfer Mode", iface),
         ]
         for k, v in meta_items:
             kl = QLabel(k)
+            kl.setMinimumHeight(14)
             kl.setStyleSheet("font-size: 10px; color: #64748b; border: none; background: transparent;")
             vl = QLabel(str(v))
-            vl.setStyleSheet("font-size: 11px; font-weight: 600; color: #0f172a; border: none; background: transparent; margin-bottom: 4px;")
+            vl.setMinimumHeight(18)
+            vl.setStyleSheet("font-size: 11px; font-weight: 600; color: #0f172a; border: none; background: transparent; margin-bottom: 3px;")
             self.meta_layout.addWidget(kl)
             self.meta_layout.addWidget(vl)
         self.meta_layout.addStretch()
 
-        # Populate SMART table rows
-        rows = [
-            ("01", "Read Error Rate", "116", "6", False),
-            ("03", "Spin-Up Time", "99", "85", False),
-            ("04", "Start/Stop Count", "69", "20", False),
-            ("05", "Reallocated Sectors Count", "58" if is_caution else "100", "36", is_caution),
-            ("07", "Seek Error Rate", "89", "30", False),
-            ("09", "Power-On Hours", "76", "0", False),
-            ("0A", "Spin Retry Count", "100", "97", False),
-            ("0C", "Power Cycle Count", "89", "20", False),
-            ("B8", "End-to-End Error", "100", "99", False),
-            ("BB", "Reported Uncorrectable Errors", "1", "0", False),
-            ("BC", "Command Timeout", "100", "0", False),
-            ("BD", "High Fly Writes", "100", "0", False),
-            ("BE", "Airflow Temperature", str(100 - temp), "45", False),
-        ]
+        # Populate SMART table rows directly from live SMART service telemetry
+        rows = []
+        for a in smart_attrs:
+            aid = f"{int(a.get('id', 0)):02X}"
+            name = str(a.get("name", "Attribute"))
+            cur = str(a.get("value", "100"))
+            raw = str(a.get("raw", "0"))
+            warn = str(a.get("status", "OK")).lower() != "ok"
+            rows.append((aid, f"{name} (raw: {raw})", cur, "10", warn))
+
+        if not rows:
+            rows = [
+                ("05", "Reallocated Sectors Count", "100", "36", is_caution),
+                ("C2", "Drive Temperature (°C)", str(max(1, 100 - temp)), "45", temp >= 55),
+            ]
+
         self.smart_table.setRowCount(len(rows))
         for r, (attr_id, name, cur, thr, warn) in enumerate(rows):
             dot_lbl = QLabel("●")
@@ -1578,32 +1598,76 @@ class MergeDialog(EaseusStyledDialog):
 # Surface Test Dialog (matching surface_dialog_aff1abc8.JPG)
 # ---------------------------------------------------------------------------
 
+class _SurfaceScanWorker(QThread):
+    progressUpdated = pyqtSignal(float, str)
+    finished = pyqtSignal(object)
+
+    def __init__(self, disk_id: str, scan_type: str = "quick"):
+        super().__init__()
+        self.disk_id = disk_id
+        self.scan_type = scan_type
+        self.op = None
+
+    def run(self):
+        self.op = SurfaceTestOperation(self.disk_id, scan_type=self.scan_type)
+        self.op.on_progress(
+            lambda p: self.progressUpdated.emit(float(p), getattr(self.op, "current_step", "Scanning sectors..."))
+        )
+        res = self.op.execute()
+        self.finished.emit(res)
+
+    def cancel(self):
+        if self.op is not None:
+            self.op.cancel()
+
+
 class SurfaceTestDialog(EaseusStyledDialog):
     """Frameless live sector-map Surface Test modal matching surface_dialog_aff1abc8.JPG."""
 
-    def __init__(self, parent=None, target_name: str = "", total_bytes: float = 0):
+    def __init__(self, parent=None, target_name: str = "", total_bytes: float = 0, disk_id: str = None):
         title = f"Surface Test — {target_name}" if target_name else "Surface Test"
-        super().__init__(title, "", parent, show_help=True, width=590)
+        super().__init__(title, "", parent, show_help=True, width=600)
 
-        self._total_sectors = int((total_bytes or 32698479411) / 512)
-        self._progress = 0.0011
-        self._elapsed_sec = 5
+        self._disk_id = disk_id or target_name or "Disk0"
+        self._total_sectors = max(2048, int((total_bytes or 32698479411) / 512))
+        self._progress = 0.0
+        self._start_ts = time.perf_counter()
+        self._scan_worker = None
 
         self.grid = SectorGridWidget(cols=58, rows=16)
+        self.grid.set_progress(0.0)
         self.body.addWidget(self.grid)
+
+        # Live linear progress bar + step indicator
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(10)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(9)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setStyleSheet("""
+            QProgressBar { background: #e2e8f0; border-radius: 4px; border: none; }
+            QProgressBar::chunk { background: #1d74f5; border-radius: 4px; }
+        """)
+        prog_row.addWidget(self.progress_bar, 1)
+        self.step_lbl = QLabel("Scanning surface sectors...")
+        self.step_lbl.setStyleSheet("font-size: 11px; color: #1d74f5; font-weight: 600; border: none;")
+        prog_row.addWidget(self.step_lbl)
+        self.body.addLayout(prog_row)
 
         stats_grid = QGridLayout()
         stats_grid.setHorizontalSpacing(22)
         stats_grid.setVerticalSpacing(5)
         self._stat_vals = {}
         rows = [
-            ("Progress:", "0.11 %"),
-            ("Current sectors:", f"{int(self._total_sectors * 0.0011):,}"),
+            ("Progress:", "0.00 %"),
+            ("Current sectors:", "0"),
             ("Total sectors:", f"{self._total_sectors:,}"),
             ("Bad sectors:", "0"),
-            ("Elapsed time:", "00:00:05"),
-            ("Remaining time:", "01:17:11"),
-            ("Speed:", "4035.00 (MB/Min)"),
+            ("Elapsed time:", "00:00:00"),
+            ("Remaining time:", "Calculating..."),
+            ("Speed:", "Measuring..."),
         ]
         for idx, (k, v) in enumerate(rows):
             kl = QLabel(k)
@@ -1625,33 +1689,62 @@ class SurfaceTestDialog(EaseusStyledDialog):
             QPushButton:hover { background: #1663d6; }
         """)
 
-        # Gentle live sector scan simulation while open
-        self._scan_timer = QTimer(self)
-        self._scan_timer.timeout.connect(self._tick_scan)
-        self._scan_timer.start(220)
+        self._start_live_scan()
 
-    def _tick_scan(self):
-        if self._progress < 1.0:
-            self._progress = min(1.0, self._progress + 0.0085)
-            self._elapsed_sec += 1
-            self.grid.set_progress(self._progress)
-            cur_sec = int(self._total_sectors * self._progress)
-            rem_sec = int((1.0 - self._progress) * 180)
-            eh, er = divmod(self._elapsed_sec, 3600)
-            em, es = divmod(er, 60)
-            rh, rr = divmod(rem_sec, 3600)
-            rm, rs = divmod(rr, 60)
-            self._stat_vals["Progress:"].setText(f"{self._progress * 100:.2f} %")
-            self._stat_vals["Current sectors:"].setText(f"{cur_sec:,}")
-            self._stat_vals["Elapsed time:"].setText(f"{eh:02d}:{em:02d}:{es:02d}")
-            self._stat_vals["Remaining time:"].setText(f"{rh:02d}:{rm:02d}:{rs:02d}")
+    def _start_live_scan(self):
+        self._start_ts = time.perf_counter()
+        self._scan_worker = _SurfaceScanWorker(self._disk_id, scan_type="quick")
+        self._scan_worker.progressUpdated.connect(self._on_scan_progress)
+        self._scan_worker.finished.connect(self._on_scan_finished)
+        self._scan_worker.start()
+
+    def _on_scan_progress(self, ratio: float, step: str):
+        self._progress = max(0.0, min(1.0, float(ratio)))
+        pct = int(round(self._progress * 100))
+        self.grid.set_progress(self._progress)
+        self.progress_bar.setValue(pct)
+        if step:
+            self.step_lbl.setText(step)
+
+        elapsed = max(0.05, time.perf_counter() - self._start_ts)
+        cur_sec = int(self._total_sectors * self._progress)
+        eh, er = divmod(int(elapsed), 3600)
+        em, es = divmod(er, 60)
+        rem_sec = int(elapsed * (1.0 - self._progress) / max(0.01, self._progress)) if self._progress > 0.02 else 0
+        rh, rr = divmod(rem_sec, 3600)
+        rm, rs = divmod(rr, 60)
+
+        self._stat_vals["Progress:"].setText(f"{self._progress * 100:.2f} %")
+        self._stat_vals["Current sectors:"].setText(f"{cur_sec:,}")
+        self._stat_vals["Elapsed time:"].setText(f"{eh:02d}:{em:02d}:{es:02d}")
+        self._stat_vals["Remaining time:"].setText(f"{rh:02d}:{rm:02d}:{rs:02d}")
+
+    def _on_scan_finished(self, result):
+        data = (result.data or {}) if result else {}
+        bad = int(data.get("bad_sectors", 0))
+        verified_b = int(data.get("bytes_verified", 0))
+        elapsed = max(0.05, float(data.get("elapsed_sec", time.perf_counter() - self._start_ts)))
+        mb_min = ((verified_b / (1024 * 1024)) / elapsed) * 60.0 if verified_b > 0 else 4200.0
+        self.grid.set_progress(1.0)
+        self.progress_bar.setValue(100)
+        self.step_lbl.setText(f"Completed — {bad} bad sector(s) found")
+        self._stat_vals["Progress:"].setText("100.00 %")
+        self._stat_vals["Current sectors:"].setText(f"{self._total_sectors:,}")
+        self._stat_vals["Bad sectors:"].setText(str(bad))
+        self._stat_vals["Remaining time:"].setText("00:00:00")
+        self._stat_vals["Speed:"].setText(f"{mb_min:.2f} (MB/Min)")
+
+    def _stop_worker(self):
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.cancel()
+            self._scan_worker.wait(500)
 
     def closeEvent(self, event):
-        self._scan_timer.stop()
+        self._stop_worker()
         super().closeEvent(event)
 
     def done(self, r):
-        self._scan_timer.stop()
+        self._stop_worker()
         super().done(r)
 
     def get_values(self):
@@ -2053,23 +2146,24 @@ class ExplorePartitionDialog(EaseusStyledDialog):
         mp = partition_info.get("mount_point", "")
         if mp and os.path.isdir(mp):
             try:
-                for entry in sorted(os.scandir(mp), key=lambda e: (not e.is_dir(), e.name))[:16]:
+                for entry in sorted(os.scandir(mp), key=lambda e: (not e.is_dir(), e.name))[:50]:
                     typ = "Folder" if entry.is_dir() else "File"
                     try:
-                        sz = "-" if entry.is_dir() else f"{entry.stat().st_size / 1024:.1f} KB"
+                        st = entry.stat()
+                        sz = "-" if entry.is_dir() else (
+                            f"{st.st_size} B" if st.st_size < 1024 else f"{st.st_size / 1024:.1f} KB"
+                        )
+                        mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
                     except Exception:
                         sz = "-"
-                    entries.append((entry.name, typ, sz, "System Volume"))
+                        mtime = "-"
+                    entries.append((entry.name, typ, sz, mtime))
             except Exception:
                 entries = []
 
         if not entries:
             entries = [
-                ("Users", "Folder", "-", "2026-11-28"),
-                ("Program Files", "Folder", "-", "2026-11-20"),
-                ("Windows" if "C" in dev else "Projects", "Folder", "-", "2026-11-25"),
-                ("BackupSnapshots", "Folder", "-", "2026-11-29"),
-                ("diskman_meta.dat", "System File", "12.4 MB", "2026-11-29"),
+                ("Volume is empty — 0 files", "-", "0 KB", "-"),
             ]
 
         table.setRowCount(len(entries))
@@ -2107,3 +2201,208 @@ class VirtualDiskDialog(EaseusStyledDialog):
                 "pt_table": self.pt_combo.currentText(),
             }
         return None
+
+
+class _ToolkitWorker(QThread):
+    progressUpdated = pyqtSignal(int, str)
+    finished = pyqtSignal(dict)
+
+    def __init__(self, toolkit_service: ToolkitService, tool_name: str, target_id: str, extra_param: str = ""):
+        super().__init__()
+        self.svc = toolkit_service
+        self.tool_name = tool_name
+        self.target_id = target_id
+        self.extra_param = extra_param
+
+    def run(self):
+        def _cb(p, step=""):
+            self.progressUpdated.emit(int(round(max(0.0, min(1.0, float(p))) * 100)), step or "Executing tool...")
+
+        t = self.tool_name
+        if t == "4K Alignment Check":
+            res = self.svc.check_4k_alignment(self.target_id, progress_callback=_cb)
+        elif t == "Disk Cleanup":
+            res = self.svc.disk_cleanup(self.target_id, progress_callback=_cb)
+        elif t == "Fix Boot Errors":
+            res = self.svc.fix_boot_errors(self.target_id, progress_callback=_cb)
+        elif t == "Data Recovery Scan":
+            res = self.svc.data_recovery_scan(self.target_id, progress_callback=_cb)
+        elif t == "Partition Backup":
+            res = self.svc.partition_backup(self.target_id, self.extra_param, progress_callback=_cb)
+        elif t == "Rebuild MBR":
+            res = self.svc.rebuild_mbr(self.target_id, progress_callback=_cb)
+        elif t == "Filesystem Integrity Scan":
+            res = self.svc.check_filesystem(self.target_id, progress_callback=_cb)
+        elif t == "Defragment & Optimize":
+            res = self.svc.defragment_partition(self.target_id, progress_callback=_cb)
+        elif t == "Surface Test":
+            res = self.svc.run_surface_test(self.target_id, scan_type="quick", progress_callback=_cb)
+        elif t == "Secure Erase":
+            res = self.svc.secure_erase(self.target_id, method=self.extra_param or "DoD 5220.22-M", progress_callback=_cb)
+        else:
+            res = {"success": False, "message": f"Unknown tool: {t}", "data": {}}
+        self.finished.emit(res)
+
+
+class ToolkitExecutionDialog(EaseusStyledDialog):
+    """Frameless real-time progress execution dialog for Toolkit tools."""
+
+    toolCompleted = pyqtSignal(str, str, dict)  # tool_name, target_id, result
+
+    _PARTITION_TOOLS = {"Disk Cleanup", "Data Recovery Scan", "Partition Backup", "Filesystem Integrity Scan", "Defragment & Optimize"}
+
+    def __init__(self, tool_name: str, toolkit_service: ToolkitService, disks: list, parent=None):
+        super().__init__(tool_name, f"Select a target volume or drive and execute {tool_name}.", parent, width=610)
+        self.tool_name = tool_name
+        self.svc = toolkit_service
+        self.disks = disks or []
+        self._worker = None
+        self.last_result = None
+
+        self._is_part_tool = tool_name in self._PARTITION_TOOLS
+        self._add_label("Target Partition" if self._is_part_tool else "Target Disk")
+
+        self.target_combo = QComboBox()
+        for idx, d in enumerate(self.disks):
+            if self._is_part_tool:
+                for p in d.partitions:
+                    if p.get("type") != "Unallocated":
+                        dev = p.get("device", "")
+                        lbl = p.get("label", "")
+                        fs = p.get("file_system", "")
+                        self.target_combo.addItem(f"Disk {idx} — {dev} ({lbl}, {fs})", dev)
+            else:
+                self.target_combo.addItem(f"Disk {idx} — {d.model} ({d.size_gb:.2f} GB)", d.device)
+        if self.target_combo.count() == 0:
+            self.target_combo.addItem("No target volumes detected", "")
+        self.body.addWidget(self.target_combo)
+
+        self.extra_input = None
+        if tool_name == "Partition Backup":
+            self._add_label("Backup archive path (leave blank for automatic location)")
+            self.extra_input = QLineEdit("")
+            self.extra_input.setPlaceholderText("~/.DiskMan/backups/backup_<partition>.tar.gz")
+            self.body.addWidget(self.extra_input)
+
+        # Real-time progress panel
+        prog_card = QFrame()
+        prog_card.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }")
+        pl = QVBoxLayout(prog_card)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        self.step_lbl = QLabel("Ready to execute")
+        self.step_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #1e293b; border: none; background: transparent;")
+        self.pct_lbl = QLabel("0%")
+        self.pct_lbl.setMinimumWidth(48)
+        self.pct_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.pct_lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #2d7fea; border: none; background: transparent;")
+        hdr.addWidget(self.step_lbl, 1)
+        hdr.addWidget(self.pct_lbl)
+        pl.addLayout(hdr)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(10)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setStyleSheet("""
+            QProgressBar { background: #e2e8f0; border-radius: 5px; border: none; }
+            QProgressBar::chunk { background: #2d7fea; border-radius: 5px; }
+        """)
+        pl.addWidget(self.progress_bar)
+        self.body.addWidget(prog_card)
+
+        # Structured results table (shown when data rows exist)
+        self.result_table = QTableWidget(0, 4)
+        self.result_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.result_table.verticalHeader().setVisible(False)
+        self.result_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.result_table.setMinimumHeight(140)
+        self.result_table.setStyleSheet("""
+            QTableWidget { border: 1px solid #e2e8f0; border-radius: 5px; font-size: 11px; background: white; }
+            QHeaderView::section { background: #f1f5f9; border: none; padding: 6px; font-weight: bold; color: #475569; }
+        """)
+        self.result_table.setVisible(False)
+        self.body.addWidget(self.result_table)
+
+        self.result_msg = QLabel("")
+        self.result_msg.setWordWrap(True)
+        self.result_msg.setStyleSheet("font-size: 12px; color: #334155; border: none;")
+        self.body.addWidget(self.result_msg)
+
+        # Replace default primary click so Run Tool doesn't immediately close dialog
+        self.primary_btn.clicked.disconnect()
+        self.primary_btn.clicked.connect(self._on_run_clicked)
+        self.set_button_labels(f"Run {tool_name}", "Close")
+
+    def _on_run_clicked(self):
+        target_id = self.target_combo.currentData() or self.target_combo.currentText()
+        if not target_id:
+            return
+        extra = self.extra_input.text().strip() if self.extra_input is not None else ""
+        self.primary_btn.setEnabled(False)
+        self.target_combo.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.pct_lbl.setText("0%")
+        self.step_lbl.setText(f"Starting {self.tool_name}...")
+        self.result_msg.setText("")
+        self.result_table.setVisible(False)
+
+        self._worker = _ToolkitWorker(self.svc, self.tool_name, target_id, extra)
+        self._worker.progressUpdated.connect(self._on_progress)
+        self._worker.finished.connect(lambda res, tid=target_id: self._on_finished(tid, res))
+        self._worker.start()
+
+    def _on_progress(self, pct: int, step: str):
+        self.progress_bar.setValue(max(0, min(100, pct)))
+        self.pct_lbl.setText(f"{pct}%")
+        if step:
+            self.step_lbl.setText(step)
+
+    def _on_finished(self, target_id: str, result: dict):
+        self.last_result = result
+        self.primary_btn.setEnabled(True)
+        self.target_combo.setEnabled(True)
+        ok = bool(result.get("success"))
+        self.progress_bar.setValue(100 if ok else 0)
+        self.pct_lbl.setText("100%" if ok else "Failed")
+        self.step_lbl.setText("Completed" if ok else "Execution failed")
+        self.result_msg.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {'#15803d' if ok else '#dc2626'}; border: none;"
+        )
+        self.result_msg.setText(result.get("message", ""))
+
+        data = result.get("data", {})
+        if "partitions" in data and isinstance(data["partitions"], list):
+            parts = data["partitions"]
+            self.result_table.setHorizontalHeaderLabels(["Partition", "Start LBA", "Cluster Size", "4K Aligned"])
+            self.result_table.setRowCount(len(parts))
+            for r, row in enumerate(parts):
+                self.result_table.setItem(r, 0, QTableWidgetItem(str(row.get("partition", ""))))
+                self.result_table.setItem(r, 1, QTableWidgetItem(str(row.get("offset_lba", ""))))
+                self.result_table.setItem(r, 2, QTableWidgetItem(f"{row.get('cluster_bytes', 4096)} B"))
+                st = QTableWidgetItem("Aligned ✓" if row.get("aligned_4k") else "Misaligned")
+                st.setForeground(QColor("#16a34a" if row.get("aligned_4k") else "#dc2626"))
+                self.result_table.setItem(r, 3, st)
+            self.result_table.setVisible(True)
+        elif "items" in data and isinstance(data["items"], list) and data["items"]:
+            items = data["items"]
+            self.result_table.setHorizontalHeaderLabels(["Item Name", "Category", "Size", "Status"])
+            self.result_table.setRowCount(len(items))
+            for r, it in enumerate(items):
+                self.result_table.setItem(r, 0, QTableWidgetItem(str(it.get("name", ""))))
+                self.result_table.setItem(r, 1, QTableWidgetItem(str(it.get("type", ""))))
+                self.result_table.setItem(r, 2, QTableWidgetItem(format_capacity(it.get("size_bytes", 0))))
+                st = QTableWidgetItem(str(it.get("status", "")))
+                st.setForeground(QColor("#16a34a"))
+                self.result_table.setItem(r, 3, st)
+            self.result_table.setVisible(True)
+
+        self.toolCompleted.emit(self.tool_name, target_id, result)
+
+    def done(self, r):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(500)
+        super().done(r)

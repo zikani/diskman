@@ -118,7 +118,7 @@ class TestOperationLifecycle(unittest.TestCase):
         )
         result = operation.execute()
         self.assertTrue(result.success)
-        self.assertIn("simulated", result.message)
+        self.assertIn("GPT", result.message)
 
     def test_wipe_disk_rejects_invalid_pass_count(self):
         operation = WipeDiskOperation(disk_id="Disk2", method=WipeMethod.ZERO, passes=0)
