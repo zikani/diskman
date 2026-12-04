@@ -4,7 +4,7 @@ import logging
 import os
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
-from ...linux_disk_engine import LinuxDiskEngine
+from ...disk_engine import DiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ class ConvertPartitionTypeOperation(BaseOperation):
                 if cancelled := self._run_step(0.55, f"Rewriting MBR/EBR chain for {self.partition_id} -> {desired}...", 0.08):
                     return cancelled
 
-                if (not safe_mode) and disk.get("image_path") and not LinuxDiskEngine.is_physical_block_device(disk["image_path"]):
+                if (not safe_mode) and disk.get("image_path") and not DiskEngine.is_physical_device(disk["image_path"]):
                     pt_specs = []
                     for p in disk["partitions"]:
                         if p.get("type") == "Unallocated":
@@ -61,7 +61,7 @@ class ConvertPartitionTypeOperation(BaseOperation):
                             "role": "system" if p.get("active") or p.get("system") else "data",
                             "letter": p.get("device", ""),
                         })
-                    ok, msg = LinuxDiskEngine.write_partition_table(
+                    ok, msg = DiskEngine.write_partition_table(
                         disk["image_path"], "MBR", pt_specs, int(disk.get("size_bytes", 0))
                     )
                     if not ok:

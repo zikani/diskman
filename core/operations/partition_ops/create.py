@@ -44,54 +44,51 @@ class CreatePartitionOperation(BaseOperation):
                 return cancelled
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
+            store = DiskStateStore.get_instance()
+            disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
+            img_path = store.get_image_path_for_disk(self.disk_id)
+            is_win_phys = (
+                platform.system() == 'Windows'
+                and (not img_path or not os.path.isfile(img_path))
+                and (disk is None or disk.get("is_physical", True))
+            )
 
-            if not safe_mode and platform.system() == 'Windows':
+            if not safe_mode and is_win_phys:
+                from ...windows_disk_engine import WindowsDiskEngine
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition creation")
-                disk_num = self.disk_id.split('PHYSICALDRIVE')[-1]
+                disk_num = WindowsDiskEngine.extract_disk_number(self.disk_id)
+                if disk_num is None:
+                    raise ValueError(f"Cannot resolve Windows physical disk number for {self.disk_id}")
                 if cancelled := self._run_step(0.35, f"Creating partition on disk {disk_num}..."):
                     return cancelled
 
                 size_mb = self.size // (1024 * 1024)
-                script_content = f"select disk {disk_num}\n"
-                if self.primary:
-                    script_content += f"create partition primary size={size_mb}\n"
-                else:
-                    script_content += f"create partition logical size={size_mb}\n"
-                if self.drive_letter:
-                    script_content += f"assign letter={self.drive_letter.upper()}\n"
-                fs_name = self.fs_type.value.upper()
-                script_content += f'format fs={fs_name} label="{self.label}" '
-                if self.quick_format:
-                    script_content += "quick "
-                script_content += "\n"
-
-                fd, path = tempfile.mkstemp(suffix=".txt", text=True)
-                try:
-                    with os.fdopen(fd, 'w') as tmp:
-                        tmp.write(script_content)
-                    result = subprocess.run(["diskpart", "/s", path], capture_output=True, text=True, check=False)
-                    if result.returncode != 0:
-                        raise RuntimeError(f"Diskpart failed: {result.stdout}")
-                finally:
-                    if os.path.exists(path):
-                        os.remove(path)
+                script_lines = WindowsDiskEngine.build_diskpart_create_script(
+                    disk_num=disk_num,
+                    size_mb=size_mb,
+                    fs_type=self.fs_type.value,
+                    label=self.label,
+                    drive_letter=self.drive_letter,
+                    quick=self.quick_format,
+                    primary=self.primary,
+                )
+                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script(script_lines, timeout=90)
+                if not dp_ok:
+                    raise RuntimeError(f"Diskpart failed: {dp_out}")
             else:
                 # Cross-platform image-backed partition allocation & filesystem metadata write
                 if cancelled := self._run_step(0.30, "Writing GPT/MBR partition table entry...", 0.12):
                     return cancelled
 
-                store = DiskStateStore.get_instance()
-                disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
-                img_path = store.get_image_path_for_disk(self.disk_id)
                 if (not safe_mode) and disk and img_path and os.path.isfile(img_path):
-                    from ...linux_disk_engine import LinuxDiskEngine
+                    from ...disk_engine import DiskEngine
                     un_off = next(
                         (store.get_partition_offset_bytes(disk, p.get("device", ""))
                          for p in disk.get("partitions", []) if p.get("type") == "Unallocated"),
                         1024 * 1024,
                     )
-                    LinuxDiskEngine.format_partition_slice(
+                    DiskEngine.format_partition_slice(
                         img_path, un_off, self.size, self.fs_type.value, label=self.label, cluster_size=self.alignment or 4096
                     )
 

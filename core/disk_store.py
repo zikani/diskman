@@ -15,7 +15,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
+from core.disk_engine import DiskEngine
 from core.linux_disk_engine import LinuxDiskEngine
+from core.windows_disk_engine import WindowsDiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +121,7 @@ class DiskStateStore:
     def _sync_backing_image_layout(self, disk: Dict, reformat_partitions: bool = False) -> None:
         """Write real binary MBR/GPT tables (and optionally format slices) to disk backing image."""
         img_path = disk.get("image_path")
-        if not img_path or LinuxDiskEngine.is_physical_block_device(img_path):
+        if not img_path or DiskEngine.is_physical_device(img_path):
             return
         self.recalculate_offsets(disk)
         pt_specs = []
@@ -494,30 +496,40 @@ class DiskStateStore:
         self._save()
         return state
 
+    def get_workspace_disks(self) -> List[Dict]:
+        """Return managed workspace disks and user-attached virtual VHD/VHDX drives."""
+        return list(self._state.get("managed_disks", []))
+
     def get_all_non_wmi_disks(self) -> List[Dict]:
-        """Return real host OS disks (via lsblk or psutil) + image-backed managed disks."""
+        """Return real host OS disks (Windows PowerShell/psutil or Linux lsblk/psutil) + managed disks."""
+        if platform.system() == "Windows":
+            win_disks = WindowsDiskEngine.discover_physical_disks()
+            if win_disks:
+                return win_disks + list(self._state.get("managed_disks", []))
+
         lsblk_disks = self._discover_lsblk_disks()
         host_parts = self._discover_host_partitions()
-        host_total = sum(p["total"] for p in host_parts) or (psutil.disk_usage("/").total)
+        root_target = "C:\\" if platform.system() == "Windows" else "/"
+        host_total = sum(p["total"] for p in host_parts) or (psutil.disk_usage(root_target).total)
 
-        root_dev = LinuxDiskEngine._mountpoint_to_device("/")
+        root_dev = "" if platform.system() == "Windows" else LinuxDiskEngine._mountpoint_to_device("/")
         pt_type = "Unknown"
         if root_dev and os.path.exists(root_dev):
-            parsed = LinuxDiskEngine.parse_partition_table(root_dev)
+            parsed = DiskEngine.parse_partition_table(root_dev)
             if parsed.get("table_type") in ("GPT", "MBR"):
                 pt_type = parsed["table_type"]
 
-        probe = LinuxDiskEngine.probe_smart_and_temp(root_dev or "", image_path="/")
+        probe = DiskEngine.probe_smart_and_temp(root_dev or "", image_path=root_target)
         host_disk = {
             "device": r"\\.\HOST_ROOT",
-            "name": f"{platform.node() or 'Linux'} System Volume",
+            "name": f"{platform.node() or platform.system()} System Volume",
             "size_bytes": host_total,
             "partitions": host_parts,
             "disk_type": "SSD",
             "status": "Healthy",
             "interface_type": probe.interface if probe.interface != "Unavailable" else "Host Filesystem",
             "serial_number": probe.serial if probe.serial != "Unavailable" else _host_machine_id(),
-            "model": probe.model or f"{platform.system()} ({host_parts[0].get('file_system', 'EXT4')})",
+            "model": probe.model or f"{platform.system()} ({host_parts[0].get('file_system', 'NTFS')})",
             "partition_table": pt_type,
             "layout_type": "Basic",
             "health_status": probe.health_status,
@@ -525,7 +537,7 @@ class DiskStateStore:
             "telemetry_available": probe.available,
             "elevation_required": probe.elevation_required,
             "telemetry_reason": probe.reason,
-            "image_path": root_dev or "/",
+            "image_path": root_dev or root_target,
             "is_physical": bool(root_dev and root_dev.startswith("/dev/")),
             "is_virtual": False,
             "is_host_protected": True,
@@ -537,7 +549,13 @@ class DiskStateStore:
         total_bytes = int(max(1.0, float(size_gb)) * 1024 ** 3)
         idx = len(self._state.get("managed_disks", [])) + 2
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
-        img_path = self._ensure_sparse_image(f"vhdx_{idx}_{safe_name}.img", total_bytes)
+        if platform.system() == "Windows":
+            ext = "vhdx" if WindowsDiskEngine.is_admin() else "vhd"
+            img_path = os.path.join(_disks_dir(), f"vhdx_{idx}_{safe_name}.{ext}")
+            if not os.path.exists(img_path):
+                WindowsDiskEngine.create_and_attach_vhd(img_path, total_bytes, pt_table=pt_table)
+        else:
+            img_path = self._ensure_sparse_image(f"vhdx_{idx}_{safe_name}.img", total_bytes)
         alloc_bytes = total_bytes - DEFAULT_FIRST_OFFSET
         drive_letter = self._next_drive_letter()
         mount_dir = os.path.join(_disks_dir(), f"vol_{drive_letter[0]}")
@@ -554,7 +572,7 @@ class DiskStateStore:
             "partition_table": pt_table.upper(),
             "layout_type": "Basic",
             "health_status": "Unavailable",
-            "temperature_c": LinuxDiskEngine.read_sysfs_temperature(),
+            "temperature_c": DiskEngine.read_temperature(),
             "telemetry_available": False,
             "elevation_required": False,
             "telemetry_reason": "Virtual VHDX image disks do not expose hardware S.M.A.R.T. sensors.",
@@ -612,6 +630,8 @@ class DiskStateStore:
             if entry.get("disk_id") != disk.get("device")
         ]
         img_path = disk.get("image_path")
+        if img_path and platform.system() == "Windows":
+            WindowsDiskEngine.detach_vhd(img_path)
         if delete_image and img_path and os.path.isfile(img_path):
             try:
                 os.remove(img_path)
@@ -623,6 +643,11 @@ class DiskStateStore:
 
     def is_protected_target(self, disk_id: str, partition_id: str = "") -> Tuple[bool, str]:
         """Check whether disk_id or partition_id refers to a host OS / system protected target."""
+        if platform.system() == "Windows":
+            win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(disk_id, partition_id)
+            if win_prot:
+                return True, win_msg
+
         for d in self.get_all_non_wmi_disks():
             d_match = disk_id and (d.get("device") == disk_id or d.get("name") == disk_id)
             if d_match and d.get("is_host_protected"):
@@ -630,6 +655,10 @@ class DiskStateStore:
                     return True, f"Host disk {d.get('name', disk_id)} is protected."
             for p in d.get("partitions", []):
                 if partition_id and p.get("device") == partition_id:
+                    if platform.system() == "Windows":
+                        p_prot, p_msg = WindowsDiskEngine.is_protected_windows_target(disk_id, partition_id, disk_meta=d, part_meta=p)
+                        if p_prot:
+                            return True, p_msg
                     if p.get("system") or p.get("mount_point") in ("/", "/boot", "/boot/efi"):
                         return True, f"System/host partition {partition_id} ({p.get('mount_point') or 'OS'}) is protected."
         return False, ""
@@ -720,6 +749,8 @@ class DiskStateStore:
 
     def _used_drive_letters(self) -> set:
         used = {"C:"}
+        if platform.system() == "Windows":
+            used |= WindowsDiskEngine.get_used_drive_letters()
         for d in self._state.get("managed_disks", []):
             for p in d["partitions"]:
                 dev = p.get("device", "")

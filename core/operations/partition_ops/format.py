@@ -50,36 +50,36 @@ class FormatPartitionOperation(BaseOperation):
             if not safe_mode and is_prot:
                 raise PermissionError(prot_msg)
 
-            if not safe_mode and platform.system() == 'Windows':
+            disk, _, part = store._find_disk_and_partition("", self.partition_id)
+            img_path = disk.get("image_path") if disk else ""
+            is_win_phys = (
+                platform.system() == 'Windows'
+                and (not img_path or not os.path.isfile(img_path))
+                and (disk is None or disk.get("is_physical", True))
+            )
+
+            if not safe_mode and is_win_phys:
+                from ...windows_disk_engine import WindowsDiskEngine
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real format operation")
-                drive_letter = self.partition_id.replace("\\", "").strip()
-                if not drive_letter.endswith(":"):
-                    drive_letter += ":"
-                cmd = ["format", drive_letter, "/FS:" + self.fs_type.value.upper(), "/V:" + self.label]
-                if self.quick_format:
-                    cmd.append("/Q")
-                if self.cluster_size > 0:
-                    cmd.append("/A:" + str(self.cluster_size))
-                if self.compression and self.fs_type == FileSystem.NTFS:
-                    cmd.append("/C")
-                if cancelled := self._run_step(0.35, f"Running: {' '.join(cmd)}"):
+                if cancelled := self._run_step(0.35, f"Formatting Windows volume {self.partition_id} as {self.fs_type.value.upper()}..."):
                     return cancelled
-                process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                try:
-                    stdout, stderr = process.communicate(input="\nY\n", timeout=120)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    raise TimeoutError("Windows format command timed out after 120 seconds")
-                if process.returncode != 0:
-                    raise RuntimeError(f"Format failed: {stderr or stdout}")
+                ok, fmt_msg = WindowsDiskEngine.format_volume(
+                    target=self.partition_id,
+                    fs_type=self.fs_type.value,
+                    label=self.label,
+                    quick=self.quick_format,
+                    cluster_size=self.cluster_size,
+                    compression=self.compression,
+                )
+                if not ok:
+                    raise RuntimeError(fmt_msg)
             else:
-                from ...linux_disk_engine import LinuxDiskEngine
+                from ...disk_engine import DiskEngine
                 step_delay = 0.07 if self.quick_format else 0.14
                 if cancelled := self._run_step(0.22, f"Clearing existing file allocation tables on {self.partition_id}...", step_delay):
                     return cancelled
 
-                disk, _, part = store._find_disk_and_partition("", self.partition_id)
                 if (not safe_mode) and part is not None:
                     mp = part.get("mount_point")
                     if mp and os.path.isdir(mp):
@@ -93,12 +93,12 @@ class FormatPartitionOperation(BaseOperation):
                 if cancelled := self._run_step(0.45, f"Writing {self.fs_type.value.upper()} filesystem structures...", step_delay):
                     return cancelled
 
-                if (not safe_mode) and disk and part and disk.get("image_path") and not LinuxDiskEngine.is_physical_block_device(disk["image_path"]):
+                if (not safe_mode) and disk and part and img_path and os.path.isfile(img_path):
                     offset_b = store.get_partition_offset_bytes(disk, self.partition_id)
                     size_b = int(part.get("total", 16 * 1024 * 1024))
                     c_sz = self.cluster_size if self.cluster_size > 0 else int(part.get("cluster_size") or 4096)
-                    LinuxDiskEngine.format_partition_slice(
-                        disk["image_path"], offset_b, size_b, self.fs_type.value, label=self.label, cluster_size=c_sz
+                    DiskEngine.format_partition_slice(
+                        img_path, offset_b, size_b, self.fs_type.value, label=self.label, cluster_size=c_sz
                     )
 
                 if cancelled := self._run_step(0.68, f"Initializing journal & allocation bitmap ({self.fs_type.value.upper()})...", step_delay):

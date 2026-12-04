@@ -1525,9 +1525,15 @@ class PerformancePage(QWidget):
             ).exec_()
             self._update_data()
         else:
+            import platform as _plat
+            hint = (
+                "Launch DiskMan as Administrator (UAC)"
+                if _plat.system() == "Windows"
+                else "Launch DiskMan with sudo or pkexec"
+            )
             CustomMessageBox(
                 "Elevated Access Required",
-                "Unable to elevate automatically in this session. Launch DiskMan with sudo or pkexec to access raw drive S.M.A.R.T. telemetry.",
+                f"Unable to elevate automatically in this session. {hint} to access raw drive S.M.A.R.T. telemetry.",
                 self,
             ).exec_()
 

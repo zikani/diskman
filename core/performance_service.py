@@ -6,8 +6,8 @@ import os
 from typing import Dict, List, Optional
 from datetime import datetime
 
+from .disk_engine import DiskEngine
 from .disk_store import DiskStateStore
-from .linux_disk_engine import LinuxDiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +90,11 @@ class PerformanceService:
     def run_benchmark(self, device_id: str) -> Dict:
         """Run a real sequential + random 4K I/O benchmark on target disk storage."""
         store = DiskStateStore.get_instance()
-        target_path = store.get_image_path_for_disk(device_id) or "/"
-        bench = LinuxDiskEngine.run_real_benchmark(target_path, sample_mb=4)
+        if hasattr(self.disk_manager, "_resolve_benchmark_target"):
+            target_path = self.disk_manager._resolve_benchmark_target(device_id)
+        else:
+            target_path = store.get_image_path_for_disk(device_id) or ("C:\\" if os.name == "nt" else "/")
+        bench = DiskEngine.run_real_benchmark(target_path, sample_mb=4)
         snapshot = self.record_performance_snapshot(device_id)
         perf = snapshot["performance"]
 

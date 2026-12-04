@@ -159,25 +159,29 @@ def calculate_hash(file_path: Union[str, Path], algorithm: str = 'sha256',
 
 def run_as_admin() -> bool:
     """Relaunch the current process with administrator privileges.
-    
+
     Returns:
-        bool: True if relaunch was successful (process will terminate), False otherwise.
+        bool: True if relaunch was successful (caller should exit), False otherwise.
     """
     try:
         if is_admin():
             return True
 
         if platform.system() == 'Windows':
-            # Use ShellExecuteEx to request elevation
-            script = sys.argv[0]
-            params = ' '.join([f'"{arg}"' for arg in sys.argv[1:]])
+            import subprocess
+            script = os.path.abspath(sys.argv[0]) if sys.argv else ""
+            cmd_args = ([script] + list(sys.argv[1:])) if not getattr(sys, "frozen", False) and script else list(sys.argv[1:])
+            params = subprocess.list2cmdline(cmd_args)
             ret = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", sys.executable, f'"{script}" {params}', None, 1
+                None, "runas", sys.executable, params, os.getcwd(), 1
             )
-            if ret > 32:
-                return True
+            return int(ret) > 32
         else:
-            # Use sudo on Unix-like systems
+            # Use pkexec when available under GUI, else sudo
+            import shutil
+            if shutil.which("pkexec") and os.environ.get("DISPLAY"):
+                os.execvp("pkexec", ["pkexec", sys.executable] + sys.argv)
+                return True
             args = ['sudo', sys.executable] + sys.argv
             os.execvp('sudo', args)
             return True
@@ -185,26 +189,68 @@ def run_as_admin() -> bool:
         logger.error(f"Failed to relaunch as admin: {e}")
     return False
 
-def lock_volume(drive_letter: str) -> Optional[int]:
-    """Lock a volume on Windows using FSCTL_LOCK_VOLUME.
-    
+
+def get_logical_drives_mask() -> set:
+    """Return assigned drive letters (e.g. {'C:', 'D:'}) on Windows via GetLogicalDrives()."""
+    used = set()
+    if platform.system() != 'Windows':
+        return used
+    try:
+        bitmask = int(ctypes.windll.kernel32.GetLogicalDrives())
+        for idx in range(26):
+            if bitmask & (1 << idx):
+                used.add(f"{chr(ord('A') + idx)}:")
+    except Exception as exc:
+        logger.debug("GetLogicalDrives failed: %s", exc)
+    return used
+
+
+def get_windows_cluster_size(root_path: str) -> Optional[int]:
+    """Query real filesystem cluster size (bytes per cluster) on Windows via GetDiskFreeSpaceW."""
+    if platform.system() != 'Windows' or not root_path:
+        return None
+    try:
+        normalized = root_path if root_path.endswith("\\") else f"{root_path.rstrip('/')}\\"
+        spc = ctypes.c_ulong(0)
+        bps = ctypes.c_ulong(0)
+        free_c = ctypes.c_ulong(0)
+        tot_c = ctypes.c_ulong(0)
+        ok = ctypes.windll.kernel32.GetDiskFreeSpaceW(
+            ctypes.c_wchar_p(normalized),
+            ctypes.byref(spc),
+            ctypes.byref(bps),
+            ctypes.byref(free_c),
+            ctypes.byref(tot_c),
+        )
+        if ok and spc.value > 0 and bps.value > 0:
+            return int(spc.value * bps.value)
+    except Exception as exc:
+        logger.debug("GetDiskFreeSpaceW failed for %s: %s", root_path, exc)
+    return None
+
+
+def lock_volume(drive_letter: str, dismount: bool = False) -> Optional[int]:
+    """Lock (and optionally dismount) a volume on Windows using FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME.
+
     Args:
         drive_letter: Drive letter like 'C:' or 'D:'
-        
+        dismount: When True, also send FSCTL_DISMOUNT_VOLUME (0x00090020)
+
     Returns:
         int: Handle to the volume if successful, None otherwise.
     """
     if platform.system() != 'Windows':
         return None
-        
+
     try:
-        # Format as \\.\C:
         clean_letter = drive_letter.replace('\\', '').strip()
+        if not clean_letter.endswith(':'):
+            clean_letter += ':'
         drive_path = f"\\\\.\\{clean_letter}"
-        
+
         # GENERIC_READ | GENERIC_WRITE = 0x80000000 | 0x40000000
         # FILE_SHARE_READ | FILE_SHARE_WRITE = 0x00000001 | 0x00000002
-        # OPEN_EXISTING = 3
+        # OPEN_EXISTING = 3, INVALID_HANDLE_VALUE = -1 (or 0xFFFFFFFF / pointer-sized)
         handle = ctypes.windll.kernel32.CreateFileW(
             drive_path,
             0x80000000 | 0x40000000,
@@ -214,13 +260,14 @@ def lock_volume(drive_letter: str) -> Optional[int]:
             0,
             None
         )
-        
-        if handle == -1:
+
+        invalid_val = ctypes.c_void_p(-1).value
+        if handle in (-1, 0, invalid_val):
             logger.error(f"Failed to open volume {drive_letter} for locking: {ctypes.get_last_error()}")
             return None
-            
-        # FSCTL_LOCK_VOLUME = 0x00090018
+
         bytes_returned = ctypes.c_ulong(0)
+        # FSCTL_LOCK_VOLUME = 0x00090018
         success = ctypes.windll.kernel32.DeviceIoControl(
             handle,
             0x00090018,
@@ -229,29 +276,46 @@ def lock_volume(drive_letter: str) -> Optional[int]:
             ctypes.byref(bytes_returned),
             None
         )
-        
+
         if not success:
             logger.error(f"Failed to lock volume {drive_letter}: {ctypes.get_last_error()}")
             ctypes.windll.kernel32.CloseHandle(handle)
             return None
-            
+
+        if dismount:
+            # FSCTL_DISMOUNT_VOLUME = 0x00090020
+            ctypes.windll.kernel32.DeviceIoControl(
+                handle,
+                0x00090020,
+                None, 0,
+                None, 0,
+                ctypes.byref(bytes_returned),
+                None
+            )
+
         return handle
     except Exception as e:
         logger.error(f"Error locking volume {drive_letter}: {e}")
         return None
 
+
+def dismount_and_lock_volume(drive_letter: str) -> Optional[int]:
+    """Convenience wrapper that locks and dismounts a Windows volume before raw write/format."""
+    return lock_volume(drive_letter, dismount=True)
+
+
 def unlock_volume(handle: int) -> bool:
     """Unlock a volume and close the handle.
-    
+
     Args:
         handle: Handle returned by lock_volume
-        
+
     Returns:
         bool: True if successful.
     """
     if not handle or platform.system() != 'Windows':
         return False
-        
+
     try:
         # FSCTL_UNLOCK_VOLUME = 0x0009001C
         bytes_returned = ctypes.c_ulong(0)

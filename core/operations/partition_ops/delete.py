@@ -31,24 +31,32 @@ class DeletePartitionOperation(BaseOperation):
                 return cancelled
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
+            store = DiskStateStore.get_instance()
+            is_prot, prot_msg = store.is_protected_target("", self.partition_id)
+            if not safe_mode and is_prot:
+                raise PermissionError(prot_msg)
 
-            if not safe_mode and platform.system() == 'Windows':
+            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            img_path = disk.get("image_path") if disk else ""
+            is_win_phys = (
+                platform.system() == 'Windows'
+                and (not img_path or not os.path.isfile(img_path))
+                and (disk is None or disk.get("is_physical", True))
+            )
+
+            if not safe_mode and is_win_phys:
+                from ...windows_disk_engine import WindowsDiskEngine
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition deletion")
                 target = self.partition_id.replace(":", "").replace("\\", "").strip().upper()
                 if cancelled := self._run_step(0.35, f"Deleting volume {target}..."):
                     return cancelled
-                script_content = f"select volume {target}\ndelete partition override\n"
-                fd, path = tempfile.mkstemp(suffix=".txt", text=True)
-                try:
-                    with os.fdopen(fd, 'w') as tmp:
-                        tmp.write(script_content)
-                    result = subprocess.run(["diskpart", "/s", path], capture_output=True, text=True, check=False)
-                    if result.returncode != 0:
-                        raise RuntimeError(f"Diskpart failed: {result.stdout}")
-                finally:
-                    if os.path.exists(path):
-                        os.remove(path)
+                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
+                    f"select volume {target}",
+                    "delete partition override",
+                ], timeout=60)
+                if not dp_ok:
+                    raise RuntimeError(f"Diskpart failed: {dp_out}")
             else:
                 if cancelled := self._run_step(0.30, f"Unmounting {self.partition_id}...", 0.08):
                     return cancelled

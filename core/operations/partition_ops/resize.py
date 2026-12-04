@@ -43,26 +43,26 @@ class ResizePartitionOperation(BaseOperation):
                 return cancelled
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
+            store = DiskStateStore.get_instance()
+            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            img_path = disk.get("image_path") if disk else ""
+            is_win_phys = (
+                platform.system() == 'Windows'
+                and (not img_path or not os.path.isfile(img_path))
+                and (disk is None or disk.get("is_physical", True))
+            )
 
-            if not safe_mode and platform.system() == 'Windows':
+            if not safe_mode and is_win_phys:
+                from ...windows_disk_engine import WindowsDiskEngine
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition resize")
-                target = self.partition_id.replace(":", "").replace("\\", "").strip().upper()
                 if self.new_size is not None:
-                    if cancelled := self._run_step(0.35, f"Calculating resize delta for {target}..."):
+                    if cancelled := self._run_step(0.45, f"Resizing Windows volume {self.partition_id}..."):
                         return cancelled
-                    script_content = f"select volume {target}\nshrink querymax\n"
-                    fd, path = tempfile.mkstemp(suffix=".txt", text=True)
-                    try:
-                        with os.fdopen(fd, 'w') as tmp:
-                            tmp.write(script_content)
-                        result = subprocess.run(["diskpart", "/s", path], capture_output=True, text=True, check=False)
-                        if result.returncode != 0:
-                            raise RuntimeError(f"Diskpart resize query failed: {result.stdout}")
-                    finally:
-                        if os.path.exists(path):
-                            os.remove(path)
-                    if cancelled := self._run_step(0.70, "Executing volume resize..."):
+                    ok, r_msg = WindowsDiskEngine.resize_volume(self.partition_id, self.new_size)
+                    if not ok:
+                        raise RuntimeError(r_msg)
+                    if cancelled := self._run_step(0.75, "Completed Windows partition resize..."):
                         return cancelled
             else:
                 if self.new_start is not None:

@@ -1493,7 +1493,8 @@ class BootableMediaPage(QWidget):
 
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Destination Target:"))
-        self.target_input = QLineEdit("/tmp/diskman-rescue.iso")
+        from core.disk_engine import DiskEngine
+        self.target_input = QLineEdit(DiskEngine.default_media_target("iso"))
         self.target_input.setFixedHeight(32)
         row2.addWidget(self.target_input, 1)
         vl.addLayout(row2)
@@ -1529,33 +1530,17 @@ class BootableMediaPage(QWidget):
         root.addStretch()
 
     def _detect_removable_target(self, kind: str) -> str:
-        """Detect real removable USB or optical block device on Linux, falling back cleanly."""
-        try:
-            proc = subprocess.run(
-                ["lsblk", "-J", "-d", "-o", "NAME,RM,TYPE,MODEL"],
-                capture_output=True, text=True, timeout=3,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                import json as _json
-                data = _json.loads(proc.stdout)
-                for dev in data.get("blockdevices", []):
-                    dtype = str(dev.get("type", "")).lower()
-                    rm = bool(dev.get("rm"))
-                    name = dev.get("name", "")
-                    if kind == "optical" and dtype == "rom" and name:
-                        return f"/dev/{name}"
-                    if kind == "usb" and rm and dtype == "disk" and name:
-                        return f"/dev/{name}"
-        except Exception:
-            pass
-        return "/tmp/diskman-usb.img" if kind == "usb" else "/tmp/diskman-rescue.iso"
+        """Detect real removable USB or optical block device cross-platform via DiskEngine."""
+        from core.disk_engine import DiskEngine
+        return DiskEngine.detect_removable_target(kind)
 
     def _select_type(self, mtype: str):
+        from core.disk_engine import DiskEngine
         self._media_type = mtype
         if mtype == "USB Boot Drive":
             self.target_input.setText(self._detect_removable_target("usb"))
         elif mtype == "Export ISO":
-            self.target_input.setText("/tmp/diskman-rescue.iso")
+            self.target_input.setText(DiskEngine.default_media_target("iso"))
         else:
             self.target_input.setText(self._detect_removable_target("optical"))
         self._update_styles()
@@ -1568,9 +1553,10 @@ class BootableMediaPage(QWidget):
         self._update_styles()
 
     def _start_build(self):
+        from core.disk_engine import DiskEngine
         self.progress.setValue(0)
         self.create_btn.setEnabled(False)
-        target = self.target_input.text().strip() or "/tmp/diskman-rescue.iso"
+        target = self.target_input.text().strip() or DiskEngine.default_media_target("iso")
         env_name = self.env_combo.currentText()
         self.status_lbl.setText(f"Building {env_name} image...")
 

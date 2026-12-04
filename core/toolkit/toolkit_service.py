@@ -311,7 +311,7 @@ class ToolkitService:
             with tarfile.open(target_path, "w:gz") as tar:
                 tar.add(meta_tmp, arcname="partition_manifest.json")
                 mp = part.get("mount_point") if part else None
-                if mp and os.path.isdir(mp) and mp != "/":
+                if mp and os.path.isdir(mp) and mp not in ("/", "C:\\", "C:/"):
                     tar.add(mp, arcname="volume_data")
 
             _emit_progress(progress_callback, 0.80, "Calculating SHA-256 backup checksum...")
@@ -333,8 +333,9 @@ class ToolkitService:
         }
 
     def create_bootable_media(self, usb_id: str, os_type: str = "Linux Rescue", progress_callback=None) -> Dict:
-        """Build a real ECMA-119 ISO9660 + El Torito bootable rescue image (and flash USB if root)."""
-        from ..linux_disk_engine import LinuxDiskEngine
+        """Build a real ECMA-119 ISO9660 + El Torito bootable rescue image (and flash USB if elevated)."""
+        from ..disk_engine import DiskEngine
+        from ..windows_disk_engine import WindowsDiskEngine
         import shutil
         import subprocess
 
@@ -343,8 +344,9 @@ class ToolkitService:
         os.makedirs(boot_dir, exist_ok=True)
 
         raw_target = str(usb_id or "").strip()
-        is_block_usb = raw_target.startswith("/dev/") and os.path.exists(raw_target)
-        if raw_target.endswith(".iso") and not raw_target.startswith("/dev/"):
+        is_linux_usb = raw_target.startswith("/dev/") and os.path.exists(raw_target)
+        is_win_usb = WindowsDiskEngine.is_physical_drive_path(raw_target)
+        if raw_target.endswith(".iso") and not is_linux_usb and not is_win_usb:
             out_path = raw_target
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         else:
@@ -354,7 +356,7 @@ class ToolkitService:
         def _cb(pct, step):
             _emit_progress(progress_callback, max(0.1, min(0.85, pct / 100.0)), step)
 
-        ok, build_msg = LinuxDiskEngine.build_iso9660_image(
+        ok, build_msg = DiskEngine.build_iso9660_image(
             output_path=out_path,
             os_type=os_type,
             label="DISKMAN_BOOT",
@@ -363,8 +365,18 @@ class ToolkitService:
         if not ok:
             return {"success": False, "message": build_msg, "data": {}}
 
-        if is_block_usb:
-            if not LinuxDiskEngine.is_admin():
+        if is_win_usb:
+            usb_ok, usb_msg, elev_req = WindowsDiskEngine.write_usb_media(raw_target, out_path, progress_cb=_cb)
+            if not usb_ok:
+                return {
+                    "success": False,
+                    "elevation_required": elev_req,
+                    "message": usb_msg,
+                    "data": {"output_path": out_path, "requested_target": raw_target},
+                }
+            build_msg = usb_msg
+        elif is_linux_usb:
+            if not DiskEngine.is_admin():
                 return {
                     "success": False,
                     "elevation_required": True,

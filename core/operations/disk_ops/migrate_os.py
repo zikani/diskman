@@ -6,9 +6,10 @@ import logging
 import os
 import shutil
 import time
+import platform
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore, _data_dir
-from ...linux_disk_engine import LinuxDiskEngine
+from ...disk_engine import DiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -70,30 +71,40 @@ class MigrateOSOperation(BaseOperation):
                 "verified_hashes": [],
             }
 
-            if not safe_mode and dst_d and dst_d.get("image_path") and not LinuxDiskEngine.is_physical_block_device(dst_d["image_path"]):
-                # Write GPT/MBR partition layout + bootable fstab & EFI plan
+            if not safe_mode:
                 staging = os.path.join(_data_dir(), "os_migration")
                 os.makedirs(staging, exist_ok=True)
-                for p in os_parts:
-                    mp = p.get("mount_point")
-                    if mp and os.path.isdir(mp) and mp != "/":
-                        for root_dir, _, files in os.walk(mp):
-                            for fn in files[:25]:
-                                fp = os.path.join(root_dir, fn)
-                                try:
-                                    digest = hashlib.sha256(open(fp, "rb").read(65536)).hexdigest()
-                                    manifest["verified_hashes"].append({"file": fp, "sha256": digest})
-                                    verified_files += 1
-                                except OSError:
-                                    pass
-                with open(os.path.join(staging, "migration_plan.json"), "w", encoding="utf-8") as mf:
-                    json.dump(manifest, mf, indent=2)
-                fstab_txt = "\n".join(
-                    f"UUID=DISKMAN-{i+1:04d}  {p.get('mount_point') or '/mnt/os'}  {(p.get('file_system') or 'ext4').lower()}  defaults  0  1"
-                    for i, p in enumerate(os_parts)
-                )
-                with open(os.path.join(staging, "fstab.migrated"), "w", encoding="utf-8") as ff:
-                    ff.write(fstab_txt + "\n")
+                if platform.system() == "Windows":
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    ok_win, msg_win, win_meta = WindowsDiskEngine.migrate_os_windows(
+                        src_d, dst_d, os_only=self.os_only, staging_dir=staging
+                    )
+                    if not ok_win:
+                        raise ValueError(msg_win)
+                    manifest["windows_migration"] = win_meta
+                elif dst_d and dst_d.get("image_path") and not DiskEngine.is_physical_device(dst_d["image_path"]):
+                    # Write GPT/MBR partition layout + bootable fstab & EFI plan
+                    for p in os_parts:
+                        mp = p.get("mount_point")
+                        if mp and os.path.isdir(mp) and mp != "/":
+                            for root_dir, _, files in os.walk(mp):
+                                for fn in files[:25]:
+                                    fp = os.path.join(root_dir, fn)
+                                    try:
+                                        with open(fp, "rb") as rf:
+                                            digest = hashlib.sha256(rf.read(65536)).hexdigest()
+                                        manifest["verified_hashes"].append({"file": fp, "sha256": digest})
+                                        verified_files += 1
+                                    except OSError:
+                                        pass
+                    with open(os.path.join(staging, "migration_plan.json"), "w", encoding="utf-8") as mf:
+                        json.dump(manifest, mf, indent=2)
+                    fstab_txt = "\n".join(
+                        f"UUID=DISKMAN-{i+1:04d}  {p.get('mount_point') or '/mnt/os'}  {(p.get('file_system') or 'ext4').lower()}  defaults  0  1"
+                        for i, p in enumerate(os_parts)
+                    )
+                    with open(os.path.join(staging, "fstab.migrated"), "w", encoding="utf-8") as ff:
+                        ff.write(fstab_txt + "\n")
 
             if cancelled := self._run_step(0.75, "Generating EFI boot configuration & verifying SHA-256 checksums...", 0.10):
                 return cancelled

@@ -28,7 +28,7 @@ class RebuildMBROperation(BaseOperation):
             store = DiskStateStore.get_instance()
             disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
             if (not safe_mode) and img_path and os.path.isfile(img_path):
-                from ...linux_disk_engine import LinuxDiskEngine
+                from ...disk_engine import DiskEngine
                 pt_specs = []
                 total_sz = os.path.getsize(img_path)
                 if disk:
@@ -46,7 +46,7 @@ class RebuildMBROperation(BaseOperation):
                         for p in disk.get("partitions", [])
                         if p.get("type") != "Unallocated"
                     ]
-                LinuxDiskEngine.write_partition_table(img_path, "MBR", pt_specs, total_sz)
+                DiskEngine.write_partition_table(img_path, "MBR", pt_specs, total_sz)
 
             if cancelled := self._run_step(0.75, "Rebuilding Master Boot Record...", 0.09):
                 return cancelled

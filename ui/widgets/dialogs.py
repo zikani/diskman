@@ -15,7 +15,7 @@ from PyQt5.QtGui import (
 )
 
 from core.disk_store import DiskStateStore
-from core.linux_disk_engine import LinuxDiskEngine
+from core.disk_engine import DiskEngine
 from core.operations.disk_ops.surface_test import SurfaceTestOperation
 from core.settings_service import SettingsService
 from core.toolkit import ToolkitService
@@ -923,13 +923,13 @@ class PropertiesDialog(DiskManStyledDialog):
         elif not target_path and os.path.exists(str(dev_name)):
             target_path = str(dev_name)
 
-        fs_meta = LinuxDiskEngine.inspect_filesystem_metadata(
+        fs_meta = DiskEngine.inspect_filesystem_metadata(
             target_path,
             offset_bytes=self._offset_bytes,
             reported_fs=fs_name,
             reported_cluster=self._target.get("cluster_size"),
         )
-        geom = LinuxDiskEngine.query_block_geometry(target_path)
+        geom = DiskEngine.query_block_geometry(target_path)
 
         # Top centered underline tab bar
         tab_bar = QFrame()
@@ -1077,7 +1077,7 @@ class PropertiesDialog(DiskManStyledDialog):
             rlbl.setWordWrap(True)
             rlbl.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none;")
             ebl.addWidget(rlbl, 1)
-            if not LinuxDiskEngine.is_admin():
+            if not DiskEngine.is_admin():
                 self.retry_elev_btn = QPushButton("Retry with Elevated Access")
                 self.retry_elev_btn.setCursor(Qt.PointingHandCursor)
                 self.retry_elev_btn.setStyleSheet(
@@ -1097,9 +1097,14 @@ class PropertiesDialog(DiskManStyledDialog):
 
     def _retry_elevated(self):
         if not run_as_admin():
+            hint = (
+                "Right-click DiskMan and choose 'Run as administrator' via UAC."
+                if DiskEngine.is_windows()
+                else "Please start DiskMan with sudo or root access."
+            )
             CustomMessageBox(
                 "Elevation Required",
-                "Could not relaunch automatically with elevated privileges. Please start DiskMan with sudo or root access.",
+                f"Could not relaunch automatically with elevated privileges. {hint}",
                 self,
                 warning=True,
             ).exec_()
@@ -1299,9 +1304,14 @@ class DiskHealthDialog(DiskManStyledDialog):
 
     def _retry_elevated(self):
         if not run_as_admin():
+            hint = (
+                "Run DiskMan as Administrator (UAC)"
+                if DiskEngine.is_windows()
+                else "Run DiskMan with sudo or root access"
+            )
             CustomMessageBox(
                 "Elevation Required",
-                "Could not restart with administrator/root privileges automatically. Run DiskMan with sudo or root access to unlock hardware S.M.A.R.T. sensors.",
+                f"Could not restart with administrator/root privileges automatically. {hint} to unlock hardware S.M.A.R.T. sensors.",
                 self,
                 warning=True,
             ).exec_()
@@ -1321,7 +1331,7 @@ class DiskHealthDialog(DiskManStyledDialog):
                     report = {}
             else:
                 probe_target = getattr(disk, "image_path", "") or getattr(disk, "device", "")
-                report = LinuxDiskEngine.probe_smart_and_temp(probe_target).to_dict()
+                report = DiskEngine.probe_smart_and_temp(disk.device, image_path=probe_target).to_dict()
 
         health = report.get("health_status") or (getattr(disk, "health_status", None) if disk else None) or "Unavailable"
         temp = report.get("temperature_c")
@@ -1377,7 +1387,7 @@ class DiskHealthDialog(DiskManStyledDialog):
         if not report.get("available") or temp is None or elev_req:
             reason = report.get("reason") or "Hardware S.M.A.R.T. attributes or thermal sensors are unavailable in this environment."
             self.notice_lbl.setText(reason)
-            self.retry_elev_btn.setVisible(not LinuxDiskEngine.is_admin())
+            self.retry_elev_btn.setVisible(not DiskEngine.is_admin())
             self.telemetry_notice.setVisible(True)
         else:
             self.telemetry_notice.setVisible(False)
@@ -1806,7 +1816,7 @@ class SurfaceTestDialog(DiskManStyledDialog):
                 resolved_bytes = float(raw_sz or 0)
             if resolved_bytes <= 0:
                 img_path = store.get_image_path_for_disk(self._disk_id) or ""
-                geom = LinuxDiskEngine.query_block_geometry(img_path or self._disk_id)
+                geom = DiskEngine.query_block_geometry(img_path or self._disk_id)
                 if geom.get("total_bytes"):
                     resolved_bytes = float(geom["total_bytes"])
 

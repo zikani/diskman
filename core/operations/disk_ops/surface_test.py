@@ -48,12 +48,17 @@ class SurfaceTestOperation(BaseOperation):
                         if cancelled := self._run_step(pct, f"Verifying sector range {i + 1}/{steps}...", 0.04):
                             return cancelled
             else:
-                probe_target = "/" if os.name != "nt" else os.getcwd()
+                import psutil
+                from ...disk_engine import DiskEngine
+                probe_target = os.getcwd() if os.name == "nt" else "/"
+                geom = DiskEngine.query_block_geometry(self.disk_id)
                 for i in range(steps):
                     if cancelled := self._check_cancelled():
                         return cancelled
                     try:
-                        os.statvfs(probe_target)
+                        usage = psutil.disk_usage(probe_target)
+                        if usage and usage.total > 0 and i == 0 and geom.get("total_bytes"):
+                            bytes_verified += min(int(geom["total_bytes"]), 4096 * steps)
                     except OSError:
                         bad_sectors += 1
                     pct = 0.12 + 0.78 * ((i + 1) / steps)

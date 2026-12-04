@@ -12,8 +12,10 @@ import platform
 import time
 import logging
 
+from core.disk_engine import DiskEngine
 from core.disk_store import DiskStateStore
-from core.linux_disk_engine import LinuxDiskEngine
+from core.utils import get_windows_cluster_size
+from core.windows_disk_engine import WindowsDiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +75,7 @@ class DiskManager:
                 self.wmi = None
 
     def attach_virtual_disk(self, name: str, size_gb: float = 64.0, pt_table: str = "GPT") -> DiskInfo:
-        """Create and attach a real sparse image-backed virtual disk (.img) to My Disks."""
+        """Create and attach a real image-backed virtual disk (.vhdx/.vhd/.img) to My Disks."""
         d_dict = DiskStateStore.get_instance().attach_virtual_disk(name, size_gb, pt_table)
         return self._dict_to_disk_info(d_dict)
 
@@ -111,45 +113,38 @@ class DiskManager:
         )
 
     def get_physical_disks(self) -> List[DiskInfo]:
-        """Get information about all physical disks and their partitions."""
+        """Get information about all physical disks and attached virtual VHD/VHDX drives."""
+        store = DiskStateStore.get_instance()
+        if platform.system() == "Windows":
+            win_disks = WindowsDiskEngine.discover_physical_disks()
+            if win_disks:
+                combined = win_disks + store.get_workspace_disks()
+                return [self._dict_to_disk_info(d) for d in combined]
+
         if self.wmi is None:
-            raw = DiskStateStore.get_instance().get_all_non_wmi_disks()
+            raw = store.get_all_non_wmi_disks()
             return [self._dict_to_disk_info(d) for d in raw]
 
         disks = []
-        
-        # Get all logical disks from psutil for usage information
-        # This gives us mountpoints and accurate used/total/free sizes
-        # Store them in a dict for easy lookup by mountpoint
         psutil_partitions_by_mountpoint = {}
         for p in psutil.disk_partitions(all=True):
-            psutil_partitions_by_mountpoint[p.mountpoint] = p # Store the entire sdiskpart named tuple
+            psutil_partitions_by_mountpoint[p.mountpoint] = p
 
-        # Iterate through physical disk drives
         for physical_disk_wmi in self.wmi.Win32_DiskDrive():
             try:
                 disk_partitions = []
-                # Use a variable to track allocated space on this physical disk
-                allocated_bytes_on_physical_disk = 0
-
-                # Find partitions associated with this physical disk drive
-                # Using associators is more robust for finding related WMI objects
+                has_host_sys = False
                 for disk_partition_wmi in physical_disk_wmi.associators("Win32_DiskDriveToDiskPartition"):
                     partition_size_bytes = int(disk_partition_wmi.Size) if disk_partition_wmi.Size else 0
-                    allocated_bytes_on_physical_disk += partition_size_bytes
-                    
-                    # Find logical disks (e.g., C:, D:) associated with this partition
                     logical_disks_on_partition = disk_partition_wmi.associators("Win32_LogicalDiskToPartition")
-                    
+                    start_offset = int(getattr(disk_partition_wmi, "StartingOffset", 0) or 0)
+
                     if logical_disks_on_partition:
                         for logical_disk_wmi in logical_disks_on_partition:
-                            mount_point = logical_disk_wmi.DeviceID + "\\" # e.g., "C:\\"
-                            
-                            # Get usage info by calling psutil.disk_usage directly
+                            mount_point = logical_disk_wmi.DeviceID + "\\"
                             usage_info = {'total': 0, 'used': 0, 'free': 0, 'percent': 0}
                             if mount_point in psutil_partitions_by_mountpoint:
                                 try:
-                                    # Call disk_usage on the mount point to get actual usage stats
                                     ps_usage = psutil.disk_usage(mount_point)
                                     usage_info = {
                                         'total': ps_usage.total,
@@ -164,108 +159,82 @@ class DiskManager:
                                         logical_disk_wmi.DeviceID,
                                         ps_e
                                     )
-                            
-                            # Determine partition type and system status more safely
-                            part_type = "Data"
+
+                            part_type = "Primary"
                             is_system = False
-                            
-                            # Safely check for SystemPartition property
-                            if getattr(logical_disk_wmi, 'SystemPartition', False):
+                            if getattr(logical_disk_wmi, 'SystemPartition', False) or getattr(logical_disk_wmi, 'BootPartition', False):
                                 is_system = True
-                                part_type = "System (Boot)"
-                            # Safely check for BootPartition property
-                            elif getattr(logical_disk_wmi, 'BootPartition', False):
+                            elif logical_disk_wmi.DeviceID and logical_disk_wmi.DeviceID.upper() == WindowsDiskEngine.get_system_drive_letter():
                                 is_system = True
-                                part_type = "System (Boot)" # Could be just "Boot" or combined
-                            
-                            # Check for common recovery partition names in VolumeName
                             if logical_disk_wmi.VolumeName and ("Recovery" in logical_disk_wmi.VolumeName or "System Reserved" in logical_disk_wmi.VolumeName):
                                 is_system = True
-                                part_type = "Recovery"
-                            
-                            # If it's a fixed drive and not yet classified as system/recovery, it's typically a data partition
-                            elif logical_disk_wmi.DriveType == 3: # DRIVE_FIXED
-                                # Keep as "Data" or more specific if needed
-                                pass
+                            if is_system:
+                                has_host_sys = True
 
-
+                            csz = get_windows_cluster_size(mount_point) or 4096
                             disk_partitions.append({
-                                'device': logical_disk_wmi.DeviceID, # e.g., "C:"
+                                'device': logical_disk_wmi.DeviceID,
                                 'mount_point': mount_point,
                                 'file_system': logical_disk_wmi.FileSystem or 'Unknown',
-                                'total': usage_info['total'], # Total size of the logical disk from psutil
-                                'used': usage_info['used'],   # Used space on the logical disk from psutil
-                                'free': usage_info['free'],   # Free space on the logical disk from psutil
-                                'percent': usage_info['percent'], # Percentage used
-                                'label': logical_disk_wmi.VolumeName or f"Local Disk ({logical_disk_wmi.DeviceID})", # Volume label or default
+                                'total': usage_info['total'],
+                                'used': usage_info['used'],
+                                'free': usage_info['free'],
+                                'percent': usage_info['percent'],
+                                'label': logical_disk_wmi.VolumeName or f"Local Disk ({logical_disk_wmi.DeviceID})",
                                 'type': part_type,
                                 'system': is_system,
+                                'cluster_size': csz,
+                                'start_byte': start_offset,
                                 'description': logical_disk_wmi.Description or 'N/A'
                             })
                     else:
-                        # This is a partition that does not have an associated logical disk (no drive letter)
-                        # This includes EFI, Recovery, MSR, or unformatted primary partitions.
                         part_name = disk_partition_wmi.Caption or "Unknown Partition"
                         part_type = "Unknown"
                         is_system_part = False
-                        
-                        # Attempt to get partition type from WMI properties or infer
-                        # PartitionType can indicate specific types like EFI, Recovery, etc.
                         wmi_partition_type = getattr(disk_partition_wmi, 'PartitionType', None)
                         if wmi_partition_type is not None:
-                            if wmi_partition_type == 0x07: # NTFS (often used for data or primary with no drive letter)
-                                part_type = "Primary (No Drive Letter)"
-                            elif wmi_partition_type == 0xEE: # GPT Protective MBR (used for GPT disks)
+                            if wmi_partition_type == 0x07:
+                                part_type = "Primary"
+                            elif wmi_partition_type == 0xEE:
                                 part_type = "GPT Protective"
                                 is_system_part = True
-                            elif wmi_partition_type == 0xEF: # EFI System Partition (ESP)
+                            elif wmi_partition_type == 0xEF:
                                 part_type = "EFI System Partition"
                                 is_system_part = True
-                            elif wmi_partition_type == 0x27: # Windows Recovery Environment
+                            elif wmi_partition_type == 0x27:
                                 part_type = "Recovery Partition"
                                 is_system_part = True
-                            elif wmi_partition_type == 0xDE: # Dell Utility Partition
+                            elif wmi_partition_type == 0xDE:
                                 part_type = "OEM Utility"
                                 is_system_part = True
                             else:
                                 part_type = f"Special ({hex(wmi_partition_type)})"
+                        if is_system_part:
+                            has_host_sys = True
 
                         disk_partitions.append({
-                            'device': disk_partition_wmi.DeviceID, # e.g., "Disk #Partition #"
-                            'mount_point': '', # No mount point
+                            'device': disk_partition_wmi.DeviceID,
+                            'mount_point': '',
                             'file_system': 'N/A',
                             'total': partition_size_bytes,
-                            'used': 0, # Assume 0 used for unmounted/unformatted partitions
+                            'used': 0,
                             'free': partition_size_bytes,
                             'percent': 0,
                             'label': part_name,
                             'type': part_type,
                             'system': is_system_part,
+                            'start_byte': start_offset,
                             'description': disk_partition_wmi.Description or 'N/A'
                         })
 
-
-                # Add "Unallocated" space placeholder if actual physical disk size is greater
-                # than the sum of all found partitions (logical + non-logical).
                 physical_disk_total_size = int(physical_disk_wmi.Size) if physical_disk_wmi.Size else 0
-                
-                # Recalculate allocated_bytes_on_physical_disk from collected partitions
-                # This ensures we account for all partition types (logical and non-logical)
-                # if we have their sizes from WMI. If not, it falls back to the initial
-                # sum from disk_partition_wmi.Size.
-                current_allocated_bytes_sum = 0
-                for part in disk_partitions:
-                    current_allocated_bytes_sum += part.get('total', 0) # Use 'total' from our dict
-
+                current_allocated_bytes_sum = sum(part.get('total', 0) for part in disk_partitions)
                 unallocated_size_bytes = physical_disk_total_size - current_allocated_bytes_sum
-                
-                # Only add unallocated if there's a significant amount.
-                # A small delta might be due to rounding or reporting differences.
-                if unallocated_size_bytes > 1024 * 1024: # Greater than 1MB
+                if unallocated_size_bytes > 1024 * 1024:
                     disk_partitions.append({
-                        'device': '', # No device ID for unallocated
+                        'device': 'Unallocated',
                         'mount_point': '',
-                        'file_system': '',
+                        'file_system': 'N/A',
                         'total': unallocated_size_bytes,
                         'used': 0,
                         'free': unallocated_size_bytes,
@@ -276,38 +245,74 @@ class DiskManager:
                         'description': 'Unallocated Space'
                     })
 
-                # Create DiskInfo object
+                probe = WindowsDiskEngine.probe_smart_and_temp(
+                    physical_disk_wmi.DeviceID,
+                    model=physical_disk_wmi.Model or "",
+                ) if platform.system() == "Windows" else None
+
                 disk = DiskInfo(
                     device=physical_disk_wmi.DeviceID,
                     name=physical_disk_wmi.Caption or "Unknown",
                     size_bytes=physical_disk_total_size,
                     partitions=disk_partitions,
-                    disk_type="SSD" if "SSD" in (physical_disk_wmi.MediaType or "").upper() or \
+                    disk_type="SSD" if "SSD" in (physical_disk_wmi.MediaType or "").upper() or
                                (physical_disk_wmi.Model and "SSD" in physical_disk_wmi.Model.upper()) else "HDD",
-                    status=physical_disk_wmi.Status or "Unknown",
-                    interface_type=physical_disk_wmi.InterfaceType or "Unknown",
-                    serial_number=physical_disk_wmi.SerialNumber.strip() if physical_disk_wmi.SerialNumber else "Unknown",
+                    status=physical_disk_wmi.Status or "Healthy",
+                    interface_type=(probe.interface if probe and probe.interface != "Unavailable" else (physical_disk_wmi.InterfaceType or "Unknown")),
+                    serial_number=(physical_disk_wmi.SerialNumber.strip() if physical_disk_wmi.SerialNumber else (probe.serial if probe else "Unavailable")),
                     model=physical_disk_wmi.Model or "Unknown",
-                    partitions_count=len(disk_partitions)
+                    partitions_count=len(disk_partitions),
+                    health_status=probe.health_status if probe else "Unavailable",
+                    temperature_c=probe.temperature_c if probe else None,
+                    elevation_required=bool(probe.elevation_required) if probe else False,
+                    telemetry_available=bool(probe.available) if probe else False,
+                    telemetry_reason=probe.reason if probe else "",
+                    is_physical=True,
+                    is_virtual=False,
+                    is_host_protected=has_host_sys,
+                    image_path=physical_disk_wmi.DeviceID,
                 )
-                
                 disks.append(disk)
-                
             except Exception as e:
-                # Log detailed error, but continue processing other disks
                 logger.exception(
                     "Error getting disk info for %s (DeviceID: %s)",
                     physical_disk_wmi.Caption,
                     physical_disk_wmi.DeviceID
                 )
                 continue
-                
+
+        # Always include attached virtual VHD/VHDX drives alongside WMI physical drives
+        for ws in store.get_workspace_disks():
+            if ws.get("is_virtual"):
+                disks.append(self._dict_to_disk_info(ws))
         return disks
-    
+
     def refresh_disk_list(self) -> List[DiskInfo]:
         """Refresh and return the list of disks"""
         DiskStateStore.get_instance().reload()
         return self.get_physical_disks()
+
+    def _resolve_benchmark_target(self, device_id: str) -> str:
+        """Resolve an existing volume root or backing VHD/image path for benchmarking."""
+        store = DiskStateStore.get_instance()
+        img = store.get_image_path_for_disk(device_id)
+        if img and os.path.isfile(img):
+            return img
+        disk = store.get_disk(device_id)
+        if disk:
+            for p in disk.get("partitions", []):
+                mp = p.get("mount_point")
+                if mp and os.path.isdir(mp):
+                    return mp
+        if platform.system() == "Windows":
+            for d in self.get_physical_disks():
+                if d.device == device_id or d.name == device_id:
+                    for p in d.partitions:
+                        mp = p.get("mount_point")
+                        if mp and os.path.isdir(mp):
+                            return mp
+            return WindowsDiskEngine.get_system_drive_letter() + "\\"
+        return "/"
 
     def _measure_real_io_baseline(self, device_id: str) -> dict:
         """Measure actual sequential/4K storage speed on target disk image or host path."""
@@ -316,9 +321,8 @@ class DiskManager:
         if device_id in cache and (now - cache[device_id]["ts"]) < 6.0:
             return dict(cache[device_id]["metrics"])
 
-        store = DiskStateStore.get_instance()
-        target_path = store.get_image_path_for_disk(device_id) or "/"
-        bench = LinuxDiskEngine.run_real_benchmark(target_path, sample_mb=2)
+        target_path = self._resolve_benchmark_target(device_id)
+        bench = DiskEngine.run_real_benchmark(target_path, sample_mb=2)
         if not bench.get("available"):
             return {
                 "read_bytes_sec": 0,
@@ -411,40 +415,51 @@ class DiskManager:
             else:
                 logger.debug("Error getting disk performance for %s: %s", device_id, e)
 
-        return {
-            'read_bytes_sec': 0, 'write_bytes_sec': 0,
-            'reads_sec': 0, 'writes_sec': 0,
-            'avg_disk_sec_transfer': 0, 'avg_disk_queue_length': 0,
-            'percent_disk_time': 0
-        }
+        return self._measure_real_io_baseline(device_id)
 
     def get_smart_report(self, device_id: str) -> Dict:
         """Probe hardware S.M.A.R.T. & temperature report cleanly without fake fallbacks."""
+        store = DiskStateStore.get_instance()
+        ws_disk = store.get_disk(device_id)
+        if ws_disk:
+            probe = DiskEngine.probe_smart_and_temp(
+                device_id,
+                image_path=ws_disk.get("image_path", ""),
+                model=ws_disk.get("model", ""),
+            )
+            return probe.to_dict()
+
+        if platform.system() == "Windows":
+            probe = WindowsDiskEngine.probe_smart_and_temp(device_id)
+            if probe.available:
+                return probe.to_dict()
+
         if self.wmi is None:
-            store = DiskStateStore.get_instance()
             all_disks = store.get_all_non_wmi_disks()
             d_match = next((d for d in all_disks if d.get("device") == device_id or d.get("name") == device_id), None)
-            dev_node = device_id if str(device_id).startswith("/dev/") else (d_match.get("image_path", "") if d_match and str(d_match.get("image_path", "")).startswith("/dev/") else "")
+            dev_node = device_id if (str(device_id).startswith("/dev/") or WindowsDiskEngine.is_physical_drive_path(device_id)) else (d_match.get("image_path", "") if d_match else "")
             img_path = d_match.get("image_path", "") if d_match else ""
             model = d_match.get("model", "") if d_match else ""
-            probe = LinuxDiskEngine.probe_smart_and_temp(dev_node, image_path=img_path, model=model)
-            return probe.to_dict()
+            return DiskEngine.probe_smart_and_temp(dev_node, image_path=img_path, model=model).to_dict()
 
         attrs = self._get_wmi_smart_attributes(device_id)
         temp = None
+        has_warning = False
         for a in attrs:
-            if a.get("id") == 194:
+            if a.get("status") in ("Warning", "Caution", "Bad"):
+                has_warning = True
+            if a.get("id") in (194, "C2", "194"):
                 try:
-                    temp = int(a["raw"])
+                    temp = int(str(a["raw"]).split()[0])
                 except (ValueError, TypeError):
                     pass
         return {
             "available": bool(attrs),
-            "elevation_required": not attrs and not LinuxDiskEngine.is_admin(),
+            "elevation_required": not attrs and not DiskEngine.is_admin(),
             "reason": "" if attrs else "S.M.A.R.T. registers unavailable or require Administrator privileges.",
             "temperature_c": temp,
             "attributes": attrs,
-            "health_status": "Good" if attrs else "Unavailable",
+            "health_status": ("Caution" if has_warning else "Good") if attrs else "Unavailable",
             "source": "wmi" if attrs else "unavailable",
             "serial": "Unavailable",
             "interface": "Unavailable",
@@ -452,9 +467,7 @@ class DiskManager:
 
     def get_smart_data(self, device_id: str) -> List[dict]:
         """Retrieve S.M.A.R.T. attributes via real probe (empty when unavailable)."""
-        if self.wmi is None:
-            return self.get_smart_report(device_id).get("attributes", [])
-        return self._get_wmi_smart_attributes(device_id)
+        return self.get_smart_report(device_id).get("attributes", [])
 
     def _get_wmi_smart_attributes(self, device_id: str) -> List[dict]:
         smart_attributes = []

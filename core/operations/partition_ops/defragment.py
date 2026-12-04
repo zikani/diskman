@@ -26,11 +26,14 @@ class DefragmentOperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
-            _, _, part = store._find_disk_and_partition("", self.partition_id)
+            disk, _, part = store._find_disk_and_partition("", self.partition_id)
             file_count = 0
-            if part and part.get("mount_point") and os.path.isdir(part["mount_point"]):
-                for _, _, files in os.walk(part["mount_point"]):
+            mp = part.get("mount_point") if part else None
+            if mp and os.path.isdir(mp) and mp not in ("/", "C:\\", "C:/"):
+                for _, _, files in os.walk(mp):
                     file_count += len(files)
+                    if file_count >= 5000:
+                        break
 
             steps = 8
             for i in range(steps):
@@ -43,6 +46,14 @@ class DefragmentOperation(BaseOperation):
                     0.05,
                 ):
                     return cancelled
+
+            if not safe_mode:
+                import platform as _plat
+                if _plat.system() == "Windows" and (not disk or not disk.get("image_path")):
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    ok, defrag_msg = WindowsDiskEngine.defragment_volume(self.partition_id, optimize=self.optimize)
+                    if not ok:
+                        logger.debug("Windows defrag notice for %s: %s", self.partition_id, defrag_msg)
 
             if self.optimize:
                 if cancelled := self._run_step(0.88, "Executing SSD TRIM & free-space compaction...", 0.08):

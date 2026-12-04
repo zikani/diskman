@@ -41,9 +41,14 @@ class ConvertDiskOperation(BaseOperation):
             if cancelled := self._run_step(0.50, "Backing up partition table header...", 0.06):
                 return cancelled
 
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
+                if is_prot:
+                    raise PermissionError(prot_msg)
+
             disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
-            if (not safe_mode) and img_path and os.path.isfile(img_path) and disk:
-                from ...linux_disk_engine import LinuxDiskEngine
+            pt_specs = []
+            if disk:
                 pt_specs = [
                     {
                         "fs": p.get("file_system", "NTFS"),
@@ -57,14 +62,30 @@ class ConvertDiskOperation(BaseOperation):
                     for p in disk.get("partitions", [])
                     if p.get("type") != "Unallocated"
                 ]
-                ok, conv_msg = LinuxDiskEngine.write_partition_table(
-                    img_path,
-                    self.target_type.value.upper(),
-                    pt_specs,
-                    int(disk.get("size_bytes", 0)),
-                )
-                if not ok:
-                    raise RuntimeError(conv_msg)
+
+            if not safe_mode:
+                import platform as _plat
+                from ...disk_engine import DiskEngine
+                if img_path and os.path.isfile(img_path) and not DiskEngine.is_physical_device(img_path):
+                    ok, conv_msg = DiskEngine.write_partition_table(
+                        img_path,
+                        self.target_type.value.upper(),
+                        pt_specs,
+                        int(disk.get("size_bytes", 0)) if disk else os.path.getsize(img_path),
+                    )
+                    if not ok:
+                        raise RuntimeError(conv_msg)
+                elif _plat.system() == "Windows" and (disk is None or disk.get("is_physical", True)):
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    ok, conv_msg = WindowsDiskEngine.convert_disk_partition_table(
+                        self.disk_id,
+                        self.target_type.value.upper(),
+                        img_path=img_path or "",
+                        pt_specs=pt_specs,
+                        total_bytes=int(disk.get("size_bytes", 0)) if disk else 0,
+                    )
+                    if not ok:
+                        raise RuntimeError(conv_msg)
 
             if cancelled := self._run_step(0.75, f"Writing {self.target_type.value.upper()} partition table...", 0.08):
                 return cancelled

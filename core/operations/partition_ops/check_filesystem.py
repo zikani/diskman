@@ -35,28 +35,44 @@ class CheckFilesystemOperation(BaseOperation):
             disk, _, part = store._find_disk_and_partition("", self.partition_id)
             checked_files = 0
             errors_found = 0
-            if part and part.get("mount_point") and os.path.isdir(part["mount_point"]):
-                for root_dir, _, files in os.walk(part["mount_point"]):
+            mp = part.get("mount_point") if part else None
+            if mp and os.path.isdir(mp) and mp not in ("/", "C:\\", "C:/"):
+                for root_dir, _, files in os.walk(mp):
                     for fn in files:
                         checked_files += 1
                         if not os.access(os.path.join(root_dir, fn), os.R_OK):
                             errors_found += 1
+                        if checked_files >= 5000:
+                            break
+                    if checked_files >= 5000:
+                        break
 
             if cancelled := self._run_step(0.55, f"Checking journal & allocation bitmaps ({checked_files} entries)...", 0.12):
                 return cancelled
 
-            if (not safe_mode) and disk and part and disk.get("image_path"):
-                from ...linux_disk_engine import LinuxDiskEngine
-                offset_b = store.get_partition_offset_bytes(disk, self.partition_id)
-                ok, check_detail = LinuxDiskEngine.check_filesystem_slice(
-                    disk["image_path"],
-                    offset_b,
-                    int(part.get("total", 0)),
-                    part.get("file_system", "EXT4"),
-                    fix_errors=self.fix_errors,
-                )
-                if not ok and "Root privileges" not in check_detail:
-                    logger.debug("Filesystem slice notice for %s: %s", self.partition_id, check_detail)
+            if not safe_mode:
+                import platform as _plat
+                from ...disk_engine import DiskEngine
+                if disk and part and disk.get("image_path"):
+                    offset_b = store.get_partition_offset_bytes(disk, self.partition_id)
+                    ok, check_detail = DiskEngine.check_filesystem_slice(
+                        disk["image_path"],
+                        offset_b,
+                        int(part.get("total", 0)),
+                        part.get("file_system", "EXT4"),
+                        fix_errors=self.fix_errors,
+                    )
+                    if not ok and "privileges" not in check_detail.lower():
+                        logger.debug("Filesystem slice notice for %s: %s", self.partition_id, check_detail)
+                elif _plat.system() == "Windows":
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    ok, check_detail = WindowsDiskEngine.check_filesystem(
+                        self.partition_id,
+                        fs_type=(part or {}).get("file_system", "NTFS"),
+                        fix_errors=self.fix_errors,
+                    )
+                    if not ok:
+                        logger.debug("Windows chkdsk notice for %s: %s", self.partition_id, check_detail)
 
             if self.fix_errors:
                 if cancelled := self._run_step(0.80, "Verifying cross-linked clusters & fixing metadata...", 0.10):

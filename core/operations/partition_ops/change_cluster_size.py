@@ -5,7 +5,7 @@ import os
 import struct
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
-from ...linux_disk_engine import LinuxDiskEngine, SECTOR_SIZE, EXT_SUPERBLOCK_OFFSET
+from ...disk_engine import SECTOR_SIZE, EXT_SUPERBLOCK_OFFSET
 
 logger = logging.getLogger(__name__)
 
