@@ -23,7 +23,12 @@ from core.operation_service import OperationService
 from core.partition_manager_service import PartitionManagerService
 from core.performance_service import PerformanceService
 from core.settings_service import SettingsService
+from core.disk_store import DiskStateStore
+from core.utils import run_as_admin
+from core.operations.disk_ops import ConvertDiskOperation, RebuildMBROperation
+from core.operations.partition_ops import FormatPartitionOperation
 from .disk_utils import DiskManager, DiskInfo
+from .theme import apply_theme, get_theme_tokens
 from .widgets import (
     CustomMessageBox,
     ConfirmOperationDialog,
@@ -112,40 +117,43 @@ class SidebarButton(QPushButton):
         self.show_dot = visible
         self.update()
 
-    def update_style(self):
-        color = "#ffffff" if self.isChecked() else "#4b5563"
+    def update_style(self, theme_setting: str = None):
+        if theme_setting is None:
+            theme_setting = SettingsService().get("theme", "Light (Default)")
+        t = get_theme_tokens(theme_setting)
+        color = "#ffffff" if self.isChecked() else t["text_secondary"]
         icon = load_svg_icon(self.icon_name, color, 17)
         if not icon.isNull():
             self.setIcon(icon)
             self.setIconSize(QSize(17, 17))
 
         if self.isChecked():
-            self.setStyleSheet("""
-                QPushButton {
+            self.setStyleSheet(f"""
+                QPushButton {{
                     border-radius: 5px;
                     text-align: left;
                     padding: 0 12px;
                     font-size: 13px;
-                    background-color: #6ba2f7;
+                    background-color: {t['active_nav']};
                     color: #ffffff;
                     font-weight: 600;
                     border: none;
-                }
+                }}
             """)
         else:
-            self.setStyleSheet("""
-                QPushButton {
+            self.setStyleSheet(f"""
+                QPushButton {{
                     border-radius: 5px;
                     text-align: left;
                     padding: 0 12px;
                     font-size: 13px;
                     background-color: transparent;
-                    color: #2c3748;
+                    color: {t['text_primary']};
                     border: none;
-                }
-                QPushButton:hover {
-                    background-color: #eaeff5;
-                }
+                }}
+                QPushButton:hover {{
+                    background-color: {t['nav_hover_bg']};
+                }}
             """)
 
     def paintEvent(self, event):
@@ -183,22 +191,28 @@ class OperationButton(QPushButton):
             self.setIcon(icon)
             self.setIconSize(QSize(16, 16))
 
-        self.setStyleSheet("""
-            QPushButton {
+        self.apply_theme()
+
+    def apply_theme(self, theme_setting: str = None):
+        if theme_setting is None:
+            theme_setting = SettingsService().get("theme", "Light (Default)")
+        t = get_theme_tokens(theme_setting)
+        self.setStyleSheet(f"""
+            QPushButton {{
                 border-radius: 5px;
                 text-align: left;
                 padding: 0 10px;
                 font-size: 13px;
                 background-color: transparent;
-                color: #1e293b;
+                color: {t['text_primary']};
                 border: none;
-            }
-            QPushButton:hover {
-                background-color: #f1f5f9;
-            }
-            QPushButton:disabled {
-                color: #cbd5e1;
-            }
+            }}
+            QPushButton:hover {{
+                background-color: {t['hover_bg']};
+            }}
+            QPushButton:disabled {{
+                color: {t['text_muted']};
+            }}
         """)
 
 
@@ -287,6 +301,7 @@ class PartitionManagerPage(QWidget):
         self.operation_service = OperationService(safe_mode=self.safe_mode)
         self.partition_service = PartitionManagerService(self.disk_manager, self.operation_service)
 
+        self.settings_service = SettingsService()
         self._disks = []
         self._disk_cards = {}
         self.selected_disk_device = None
@@ -301,40 +316,42 @@ class PartitionManagerPage(QWidget):
         self._op_worker = None
         self._active_target_disks = set()
 
+        self._auto_refresh_timer = QTimer(self)
+        self._auto_refresh_timer.timeout.connect(self._on_auto_refresh_tick)
+
         self.setup_ui()
+        self._sync_settings(self.settings_service.all())
         QTimer.singleShot(60, self.load_disks)
 
     def setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ── Center Pane (My Disks + Legend + Properties + Bottom Bar) ──────
         center = QWidget()
-        center.setStyleSheet("background-color: #ffffff;")
+        center.setObjectName("pageSurface")
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(24, 16, 20, 12)
         center_layout.setSpacing(12)
 
-        # Header row: My Disks  ....  [Virtual Disk v] [Card] [List] [Refresh]
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
         title_lbl = QLabel("My Disks")
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: bold; color: #1e293b;")
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: bold;")
         top_bar.addWidget(title_lbl)
         top_bar.addStretch()
 
         self.virtual_disk_btn = QPushButton("Virtual Disk  ▾")
         self.virtual_disk_btn.setFixedHeight(28)
         self.virtual_disk_btn.setCursor(Qt.PointingHandCursor)
-        self.virtual_disk_btn.setToolTip("Create or attach a virtual VHD/VHDX disk")
+        self.virtual_disk_btn.setToolTip("Create or attach a virtual disk image")
         self.virtual_disk_btn.setStyleSheet("""
             QPushButton {
-                background: #eef4fc; color: #334155; border: 1px solid #dbe6f5;
+                background: #eef4fc; color: #1d4ed8; border: 1px solid #bfdbfe;
                 border-radius: 5px; font-size: 12px; font-weight: 600; padding: 0 11px;
             }
-            QPushButton:hover { background: #e1ecfa; color: #1d4ed8; }
+            QPushButton:hover { background: #dbeafe; }
         """)
         self.virtual_disk_btn.clicked.connect(self._open_virtual_disk_dialog)
 
@@ -353,10 +370,8 @@ class PartitionManagerPage(QWidget):
         top_bar.addWidget(self.refresh_btn)
         center_layout.addLayout(top_bar)
 
-        # View stack: Card view (index 0) and List/Table view (index 1)
         self.view_stack = QStackedWidget()
 
-        # 0: Scrollable Disk Cards
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.NoFrame)
@@ -371,7 +386,6 @@ class PartitionManagerPage(QWidget):
         self.scroll_area.setWidget(self.scroll_content)
         self.view_stack.addWidget(self.scroll_area)
 
-        # 1: List / Table view
         self.list_table = QTableWidget(0, 7)
         self.list_table.setHorizontalHeaderLabels(
             ["Disk", "Partition", "Label", "File System", "Capacity", "Used", "Type"]
@@ -380,25 +394,15 @@ class PartitionManagerPage(QWidget):
         self.list_table.verticalHeader().setVisible(False)
         self.list_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.list_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.list_table.setStyleSheet("""
-            QTableWidget { border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; background: white; }
-            QHeaderView::section { background: #f8fafc; padding: 8px; border: none; font-weight: bold; color: #475569; font-size: 11px; }
-            QTableWidget::item { padding: 6px; }
-        """)
         self.list_table.itemSelectionChanged.connect(self._on_list_row_selected)
         self.view_stack.addWidget(self.list_table)
 
         center_layout.addWidget(self.view_stack, 1)
 
-        # Centered DiskMan Legend Chip
         legend_wrap = QHBoxLayout()
         legend_wrap.addStretch()
         legend_pill = QFrame()
-        legend_pill.setStyleSheet("""
-            QFrame {
-                background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;
-            }
-        """)
+        legend_pill.setObjectName("dialogCard")
         lp = QHBoxLayout(legend_pill)
         lp.setContentsMargins(12, 4, 12, 4)
         lp.setSpacing(14)
@@ -412,7 +416,7 @@ class PartitionManagerPage(QWidget):
             dot.setFixedSize(10, 10)
             dot.setStyleSheet(f"background: {color}; border-radius: 2px; border: none;")
             lbl = QLabel(name)
-            lbl.setStyleSheet("font-size: 11px; color: #475569; border: none;")
+            lbl.setStyleSheet("font-size: 11px; color: #64748b; border: none;")
             lp.addWidget(dot)
             lp.addWidget(lbl)
         legend_wrap.addWidget(legend_pill)
@@ -596,18 +600,11 @@ class PartitionManagerPage(QWidget):
         sidebar = QFrame()
         sidebar.setObjectName("rightOpsSidebar")
         sidebar.setFixedWidth(225)
-        sidebar.setStyleSheet("""
-            QFrame#rightOpsSidebar {
-                background-color: #ffffff;
-                border-left: 1px solid #edf0f5;
-            }
-        """)
 
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(14, 16, 14, 14)
         sl.setSpacing(6)
 
-        # Header showing selected Disk or Partition
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
         self.sidebar_target_icon = QLabel()
@@ -616,15 +613,14 @@ class PartitionManagerPage(QWidget):
         hdr.addWidget(self.sidebar_target_icon)
 
         self.partition_label_sidebar = QLabel("Disk 0")
-        self.partition_label_sidebar.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+        self.partition_label_sidebar.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
         hdr.addWidget(self.partition_label_sidebar, 1)
         sl.addLayout(hdr)
 
-        # Health + Temperature telemetry chips (Drive Health & Temp)
         chips_row = QHBoxLayout()
         chips_row.setSpacing(8)
-        self.health_chip = DiskManTelemetryChip("warning", "Caution", "#f59e0b", 0.50)
-        self.temp_chip = DiskManTelemetryChip("thermometer", "41°C", "#2d7fea", 0.45)
+        self.health_chip = DiskManTelemetryChip("info", "Health: N/A", "#64748b", 0.0)
+        self.temp_chip = DiskManTelemetryChip("thermometer", "Temp: N/A", "#64748b", 0.0)
         self.health_chip.clicked.connect(self.telemetryClicked.emit)
         self.temp_chip.clicked.connect(self.telemetryClicked.emit)
         chips_row.addWidget(self.health_chip, 1)
@@ -780,8 +776,50 @@ class PartitionManagerPage(QWidget):
 
         return sidebar
 
+    def _filtered_partitions(self, disk) -> list:
+        show_sys = bool(self.settings_service.get("show_system_partitions", True))
+        show_unalloc = bool(self.settings_service.get("show_unallocated_space", True))
+        result = []
+        for p in (disk.partitions or []):
+            ptype = p.get("type", "")
+            if not show_unalloc and ptype == "Unallocated":
+                continue
+            if not show_sys and bool(p.get("system")):
+                continue
+            result.append(p)
+        return result
+
+    def _sync_settings(self, settings: dict):
+        self.settings_service._settings = dict(settings)
+        interval_ms = max(1000, int(settings.get("performance_poll_interval_ms", 2000) or 2000))
+        auto_refresh = bool(settings.get("auto_refresh_disk_info", True))
+        if auto_refresh:
+            self._auto_refresh_timer.start(max(4000, interval_ms * 3))
+        else:
+            self._auto_refresh_timer.stop()
+
+    def _on_auto_refresh_tick(self):
+        if self._op_worker is not None and self._op_worker.isRunning():
+            return
+        if self.partition_service.get_pending_operations_count() > 0:
+            return
+        if self.isVisible():
+            self.load_disks()
+
+    def apply_theme(self, theme_setting: str):
+        self.health_chip.apply_theme(theme_setting)
+        self.temp_chip.apply_theme(theme_setting)
+        for btn in self.op_buttons.values():
+            btn.apply_theme(theme_setting)
+        for card in self._disk_cards.values():
+            card.apply_theme(theme_setting)
+        if self.selected_disk_device:
+            _, d = self._find_disk(self.selected_disk_device)
+            if d:
+                self._update_telemetry_chips(d)
+
     def load_disks(self):
-        """Load and display all physical disks in DiskMan card & table views."""
+        """Load and display all physical & virtual disks in DiskMan card & table views."""
         self.update_status("Loading disk information...")
         self.refresh_btn.setEnabled(False)
 
@@ -793,6 +831,7 @@ class PartitionManagerPage(QWidget):
         self._disk_cards.clear()
 
         try:
+            prev_disk = self.selected_disk_device
             disks = self.partition_service.load_disks()
             self._disks = disks
             if not disks:
@@ -800,17 +839,18 @@ class PartitionManagerPage(QWidget):
                 return
 
             for idx, disk in enumerate(disks):
-                card = DiskManDiskCard(disk, idx)
+                vis_parts = self._filtered_partitions(disk)
+                card = DiskManDiskCard(disk, idx, partitions=vis_parts)
                 card.diskSelected.connect(self.on_disk_selected)
                 card.partitionSelected.connect(self.on_partition_selected_with_meta)
+                card.detachRequested.connect(self._detach_virtual_disk)
                 self.scroll_layout.insertWidget(self.scroll_layout.count() - 1, card)
                 self._disk_cards[disk.device] = card
 
             self._populate_list_table(disks)
 
-            # Default select Disk 0 for immediate inspection
-            first_disk = disks[0]
-            self.on_disk_selected(first_disk.device)
+            target_dev = prev_disk if any(d.device == prev_disk for d in disks) else disks[0].device
+            self.on_disk_selected(target_dev)
             self.update_status(f"Loaded {len(disks)} disk(s).")
         except Exception as e:
             logger.exception("Error loading disks")
@@ -822,7 +862,7 @@ class PartitionManagerPage(QWidget):
     def _populate_list_table(self, disks):
         rows = []
         for idx, d in enumerate(disks):
-            for p in d.partitions:
+            for p in self._filtered_partitions(d):
                 rows.append((idx, d, p))
         self.list_table.setRowCount(len(rows))
         for r, (idx, d, p) in enumerate(rows):
@@ -863,20 +903,49 @@ class PartitionManagerPage(QWidget):
     def _update_telemetry_chips(self, disk):
         if not disk:
             return
-        health = getattr(disk, "health_status", "Good")
-        temp = getattr(disk, "temperature_c", 38)
-        if health != "Good":
-            self.health_chip.set_state("warning", health, "#f59e0b")
-        else:
+        health = getattr(disk, "health_status", "Unavailable")
+        temp = getattr(disk, "temperature_c", None)
+        temp_warnings = bool(self.settings_service.get("temp_warnings", True))
+        temp_thresh = int(self.settings_service.get("temp_threshold_c", 55) or 55)
+
+        if health == "Good":
             self.health_chip.set_state("check_fs", "Good", "#16a34a")
-        self.temp_chip.set_state("thermometer", f"{temp}°C", "#2d7fea")
+        elif health == "Unavailable":
+            self.health_chip.set_state("info", "Health: N/A", "#64748b")
+        else:
+            self.health_chip.set_state("warning", health, "#f59e0b")
+
+        if temp is None:
+            self.temp_chip.set_state("thermometer", "Temp: N/A", "#64748b")
+        elif temp_warnings and temp >= temp_thresh:
+            self.temp_chip.set_state("warning", f"{temp}°C (High)", "#dc2626")
+        else:
+            self.temp_chip.set_state("thermometer", f"{temp}°C", "#2d7fea")
 
     def _open_virtual_disk_dialog(self):
         vals = VirtualDiskDialog(self).get_values()
         if vals:
             self.disk_manager.attach_virtual_disk(vals["name"], vals["size_gb"], vals["pt_table"])
             self.load_disks()
+            self.operationsCompleted.emit()
             self.update_status(f"Attached virtual disk '{vals['name']}' ({vals['size_gb']:.0f} GB, {vals['pt_table']}).")
+
+    def _detach_virtual_disk(self, disk_device: str):
+        confirm = ConfirmOperationDialog(
+            "Detach Virtual Disk",
+            f"Detach virtual disk {disk_device}?",
+            "This removes the virtual disk from DiskMan and cleans up its workspace image file.",
+            warning=True,
+            parent=self,
+        )
+        if confirm.exec_() != QDialog.Accepted:
+            return
+        if self.disk_manager.detach_virtual_disk(disk_device, delete_file=True):
+            self.load_disks()
+            self.operationsCompleted.emit()
+            self.update_status(f"Detached virtual disk {disk_device}.")
+        else:
+            self.update_status(f"Failed to detach {disk_device}.", error=True)
 
     def _explore_selected_partition(self):
         if self.selected_partition_dict:
@@ -972,19 +1041,22 @@ class PartitionManagerPage(QWidget):
                 kl.setStyleSheet("font-size: 12px; color: #64748b;")
                 kl.setFixedWidth(96)
                 vl = QLabel(str(v))
-                vl.setStyleSheet("font-size: 12px; color: #1e293b; font-weight: 500;")
+                vl.setStyleSheet("font-size: 12px; font-weight: 500;")
                 self.props_grid.addWidget(kl, r_idx, col_offset * 2)
                 self.props_grid.addWidget(vl, r_idx, col_offset * 2 + 1)
         self.props_grid.setColumnStretch(1, 1)
         self.props_grid.setColumnStretch(3, 1)
 
     def show_selected_properties_dialog(self):
+        store = DiskStateStore.get_instance()
         if self._selection_mode == "partition" and self.selected_partition_dict is not None:
+            _, disk = self._find_disk(self.selected_disk_device or "")
             p = self.selected_partition_dict
             total_b = float(p.get("total", 0) or 0)
             used_b = float(p.get("used", 0) or 0)
             free_b = float(p.get("free", total_b - used_b) or 0)
-            fs = p.get("file_system", "NTFS") or "NTFS"
+            fs = p.get("file_system", "Unformatted") or "Unformatted"
+            offset_b = store.get_partition_offset_bytes(self.selected_disk_device, self.selected_partition_label)
             props = [
                 ("Disk Device", self.selected_disk_device),
                 ("Partition", self.selected_partition_label),
@@ -1001,6 +1073,8 @@ class PartitionManagerPage(QWidget):
                 props,
                 self,
                 target_info=p,
+                disk_info=disk,
+                offset_bytes=offset_b,
             ).exec_()
         else:
             idx, disk = self._find_disk(self.selected_disk_device or "")
@@ -1029,6 +1103,8 @@ class PartitionManagerPage(QWidget):
                         "used": used_b,
                         "free": max(0.0, total_b - used_b),
                     },
+                    disk_info=disk,
+                    offset_bytes=0,
                 ).exec_()
 
     def update_operation_buttons_state(self):
@@ -1230,10 +1306,24 @@ class PartitionManagerPage(QWidget):
         self._notify_tasks_queue_changed()
 
     def confirm_and_apply_operations(self):
-        if not self.partition_service.get_pending_operations_count():
+        queued = self.partition_service.get_pending_operations()
+        if not queued:
             CustomMessageBox("No Operations", "There are no pending operations to apply.", self).exec_()
             return
+        store = DiskStateStore.get_instance()
+        has_protected_or_physical = any(
+            store.is_protected_target(op.disk_id, op.partition_id)
+            or (getattr(store.get_disk(op.disk_id), "is_physical", False) if store.get_disk(op.disk_id) else False)
+            for op in queued
+        )
+        require_confirm = bool(self.settings_service.get("require_destructive_confirmation", True))
+        if not require_confirm and not has_protected_or_physical:
+            self.apply_operations()
+            return
+
         summary = "The following operations will be executed:\n\n" + self.partition_service.get_operation_summary()
+        if has_protected_or_physical:
+            summary += "\n\n⚠ Warning: One or more operations target a physical or host disk."
         summary += "\n\nDo you want to continue?"
         confirm_dialog = ConfirmOperationDialog(
             "Execute Pending Operations",
@@ -1243,6 +1333,10 @@ class PartitionManagerPage(QWidget):
             parent=self,
         )
         if confirm_dialog.exec_() == QDialog.Accepted:
+            if has_protected_or_physical:
+                for op in queued:
+                    op.params = dict(op.params or {})
+                    op.params["confirm_physical"] = True
             self.apply_operations()
         else:
             self.update_status("Operations cancelled by user.")
@@ -1360,10 +1454,18 @@ class PartitionManagerPage(QWidget):
             self._tasks_listener.set_pending_operations(self.partition_service.get_pending_operations())
 
     def update_status(self, message: str, error: bool = False):
+        t = get_theme_tokens(self.settings_service.get("theme", "Light (Default)"))
         if error:
-            self.status_bar.setStyleSheet("QStatusBar { background: #fef2f2; color: #dc2626; border-top: 1px solid #fecaca; font-size: 11px; padding: 2px 6px; }")
+            bg = "#450a0a" if t["mode"] == "dark" else "#fef2f2"
+            fg = "#fca5a5" if t["mode"] == "dark" else "#dc2626"
+            bd = "#7f1d1d" if t["mode"] == "dark" else "#fecaca"
+            self.status_bar.setStyleSheet(
+                f"QStatusBar {{ background: {bg}; color: {fg}; border-top: 1px solid {bd}; font-size: 11px; padding: 2px 6px; }}"
+            )
         else:
-            self.status_bar.setStyleSheet("QStatusBar { background: #ffffff; color: #64748b; border-top: 1px solid #f1f5f9; font-size: 11px; padding: 2px 6px; }")
+            self.status_bar.setStyleSheet(
+                f"QStatusBar {{ background: {t['surface_bg']}; color: {t['text_secondary']}; border-top: 1px solid {t['divider']}; font-size: 11px; padding: 2px 6px; }}"
+            )
         self.status_bar.showMessage(message)
 
 
@@ -1374,21 +1476,35 @@ class PerformancePage(QWidget):
         super().__init__(parent)
         self.disk_manager = DiskManager()
         self.performance_service = PerformanceService(self.disk_manager)
+        self.settings_service = SettingsService()
         self._disks = []
         self._selected_disk_device = None
-        self._perf_data = {"read": 0.0, "write": 0.0, "iops": 0, "latency": 0.0, "queue": 0.0, "temp": 38}
+        self._last_bench = {}
+        self._perf_data = {
+            "read": 0.0, "write": 0.0, "rand_read": 0.0, "rand_write": 0.0,
+            "iops": 0, "latency": 0.0, "queue": 0.0, "temp": None,
+        }
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._update_data)
-        self._timer.start(2000)
+        poll_ms = max(1000, int(self.settings_service.get("performance_poll_interval_ms", 2000) or 2000))
+        self._timer.start(poll_ms)
         self._setup_ui()
         self._load_disks()
+
+    def _sync_settings(self, settings: dict):
+        self.settings_service._settings = dict(settings)
+        poll_ms = max(1000, int(settings.get("performance_poll_interval_ms", 2000) or 2000))
+        self._timer.setInterval(poll_ms)
+        self._update_data()
 
     def _load_disks(self):
         try:
             self._disks = self.disk_manager.get_physical_disks()
+            self.disk_combo.blockSignals(True)
             self.disk_combo.clear()
             for idx, disk in enumerate(self._disks):
                 self.disk_combo.addItem(f"Disk {idx} — {disk.model}", disk.device)
+            self.disk_combo.blockSignals(False)
             if self._disks:
                 self._selected_disk_device = self._disks[0].device
                 self._update_data()
@@ -1400,33 +1516,75 @@ class PerformancePage(QWidget):
             self._selected_disk_device = self.disk_combo.itemData(index)
             self._update_data()
 
+    def _on_retry_elevated_access(self):
+        if run_as_admin():
+            CustomMessageBox(
+                "Elevated Access",
+                "Relaunched DiskMan with elevated privileges to read hardware S.M.A.R.T. sensors.",
+                self,
+            ).exec_()
+            self._update_data()
+        else:
+            CustomMessageBox(
+                "Elevated Access Required",
+                "Unable to elevate automatically in this session. Launch DiskMan with sudo or pkexec to access raw drive S.M.A.R.T. telemetry.",
+                self,
+            ).exec_()
+
     def _update_data(self):
         if not self._selected_disk_device:
             return
         perf = self.performance_service.get_disk_performance(self._selected_disk_device)
-        self._perf_data["read"] = perf['read_bytes_sec'] / (1024 * 1024)
-        self._perf_data["write"] = perf['write_bytes_sec'] / (1024 * 1024)
-        self._perf_data["iops"] = perf['reads_sec'] + perf['writes_sec']
-        self._perf_data["latency"] = perf['avg_disk_sec_transfer']
-        self._perf_data["queue"] = perf['avg_disk_queue_length']
+        self._perf_data["read"] = perf["read_bytes_sec"] / (1024 * 1024)
+        self._perf_data["write"] = perf["write_bytes_sec"] / (1024 * 1024)
+        bench_cache = self._last_bench.get(self._selected_disk_device, {})
+        self._perf_data["rand_read"] = float(
+            bench_cache.get("random_4k_read_mb_s", perf.get("rand_4k_read_mb_s", 0.0)) or 0.0
+        )
+        self._perf_data["rand_write"] = float(
+            bench_cache.get("random_4k_write_mb_s", perf.get("rand_4k_write_mb_s", 0.0)) or 0.0
+        )
+        self._perf_data["iops"] = perf["reads_sec"] + perf["writes_sec"]
+        self._perf_data["latency"] = perf["avg_disk_sec_transfer"]
+        self._perf_data["queue"] = perf["avg_disk_queue_length"]
 
-        smart_attrs = self.performance_service.get_smart_data(self._selected_disk_device)
-        temp = self.performance_service.get_temperature(self._selected_disk_device)
-        self._perf_data["temp"] = temp if temp is not None else 38
+        report = self.performance_service.get_smart_report(self._selected_disk_device)
+        smart_attrs = report.get("attributes") or []
+        temp = report.get("temperature_c")
+        self._perf_data["temp"] = temp
 
         if not smart_attrs:
             self.smart_table.setRowCount(1)
-            self.smart_table.setItem(0, 0, QTableWidgetItem("SMART data unavailable for this drive"))
-            self.smart_table.setItem(0, 1, QTableWidgetItem(""))
-            self.smart_table.setItem(0, 2, QTableWidgetItem(""))
+            msg = report.get("reason") or "S.M.A.R.T. data unavailable without elevated access"
+            self.smart_table.setItem(0, 0, QTableWidgetItem(msg))
+            self.smart_table.setItem(0, 1, QTableWidgetItem("Unavailable"))
+            st_item = QTableWidgetItem("Elevation Needed" if report.get("elevation_required") else "Unavailable")
+            st_item.setForeground(QColor("#f59e0b" if report.get("elevation_required") else "#64748b"))
+            self.smart_table.setItem(0, 2, st_item)
+            self.health_bar.setValue(0)
+            self.health_pct.setText("Unavailable")
+            self.health_pct.setStyleSheet("color: #64748b; font-weight: bold; font-size: 12px; border: none;")
+            self.retry_elev_btn.setVisible(True)
         else:
             self.smart_table.setRowCount(len(smart_attrs))
+            warnings = 0
             for row, attr in enumerate(smart_attrs):
-                self.smart_table.setItem(row, 0, QTableWidgetItem(attr['name']))
-                self.smart_table.setItem(row, 1, QTableWidgetItem(attr['raw']))
-                status_item = QTableWidgetItem(attr['status'])
-                status_item.setForeground(QColor("#16a34a") if attr['status'] == "OK" else QColor("#dc2626"))
+                self.smart_table.setItem(row, 0, QTableWidgetItem(str(attr.get("name", ""))))
+                self.smart_table.setItem(row, 1, QTableWidgetItem(str(attr.get("raw", ""))))
+                status_str = str(attr.get("status", "OK"))
+                if status_str != "OK":
+                    warnings += 1
+                status_item = QTableWidgetItem(status_str)
+                status_item.setForeground(QColor("#16a34a") if status_str == "OK" else QColor("#dc2626"))
                 self.smart_table.setItem(row, 2, status_item)
+            score = report.get("health_score")
+            if score is None:
+                score = max(20, 100 - warnings * 25)
+            self.health_bar.setValue(int(score))
+            self.health_pct.setText(f"{int(score)}%")
+            col = "#16a34a" if score >= 80 else ("#f59e0b" if score >= 50 else "#dc2626")
+            self.health_pct.setStyleSheet(f"color: {col}; font-weight: bold; font-size: 12px; border: none;")
+            self.retry_elev_btn.setVisible(bool(report.get("elevation_required")))
 
         self._refresh_ui_elements(perf)
 
@@ -1436,43 +1594,55 @@ class PerformancePage(QWidget):
         self._stat_labels["IOPS"].setText(f"{int(self._perf_data['iops']):,}")
         self._stat_labels["Latency"].setText(f"{self._perf_data['latency']:.1f} ms")
         self._stat_labels["Queue Depth"].setText(f"{self._perf_data['queue']:.1f}")
-        self._stat_labels["Temperature"].setText(f"{self._perf_data['temp']}°C")
+
+        temp = self._perf_data["temp"]
+        temp_warnings = bool(self.settings_service.get("temp_warnings", True))
+        temp_thresh = int(self.settings_service.get("temp_threshold_c", 55) or 55)
+        if temp is None:
+            self._stat_labels["Temperature"].setText("Unavailable")
+            self._stat_labels["Temperature"].setStyleSheet("font-size: 14px; font-weight: bold; color: #64748b; border: none;")
+        elif temp_warnings and temp >= temp_thresh:
+            self._stat_labels["Temperature"].setText(f"{temp}°C (High)")
+            self._stat_labels["Temperature"].setStyleSheet("font-size: 16px; font-weight: bold; color: #dc2626; border: none;")
+        else:
+            self._stat_labels["Temperature"].setText(f"{temp}°C")
+            self._stat_labels["Temperature"].setStyleSheet("font-size: 16px; font-weight: bold; color: #16a34a; border: none;")
 
         bar_read, lbl_read = self._bars["Sequential Read"]
-        bar_read.setValue(min(100, int(self._perf_data['read'] / 6)))
+        bar_read.setValue(min(100, int(self._perf_data["read"] / 6)))
         lbl_read.setText(f"{self._perf_data['read']:.1f} MB/s")
 
         bar_write, lbl_write = self._bars["Sequential Write"]
-        bar_write.setValue(min(100, int(self._perf_data['write'] / 6)))
+        bar_write.setValue(min(100, int(self._perf_data["write"] / 6)))
         lbl_write.setText(f"{self._perf_data['write']:.1f} MB/s")
 
         bar_rand_r, lbl_rand_r = self._bars["Random Read 4K"]
-        rand_r = self._perf_data['read'] * 0.42
+        rand_r = self._perf_data["rand_read"]
         bar_rand_r.setValue(min(100, int(rand_r / 3)))
         lbl_rand_r.setText(f"{rand_r:.1f} MB/s")
 
         bar_rand_w, lbl_rand_w = self._bars["Random Write 4K"]
-        rand_w = self._perf_data['write'] * 0.38
+        rand_w = self._perf_data["rand_write"]
         bar_rand_w.setValue(min(100, int(rand_w / 3)))
         lbl_rand_w.setText(f"{rand_w:.1f} MB/s")
 
         bar_riops, lbl_riops = self._bars["Read IOPS"]
-        bar_riops.setValue(min(100, int(perf['reads_sec'] / 60)))
+        bar_riops.setValue(min(100, int(perf["reads_sec"] / 60)))
         lbl_riops.setText(f"{int(perf['reads_sec']):,}")
 
         bar_wiops, lbl_wiops = self._bars["Write IOPS"]
-        bar_wiops.setValue(min(100, int(perf['writes_sec'] / 60)))
+        bar_wiops.setValue(min(100, int(perf["writes_sec"] / 60)))
         lbl_wiops.setText(f"{int(perf['writes_sec']):,}")
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         top = QHBoxLayout()
         title = QLabel("Disk Performance & S.M.A.R.T. Monitor")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         top.addWidget(title)
         top.addStretch()
 
@@ -1480,7 +1650,6 @@ class PerformancePage(QWidget):
         self.disk_combo.setFixedWidth(300)
         self.disk_combo.setFixedHeight(32)
         self.disk_combo.currentIndexChanged.connect(self._on_disk_changed)
-        self.disk_combo.setStyleSheet("QComboBox { border: 1px solid #cbd5e1; border-radius: 5px; padding: 0 10px; font-size: 12px; background: #f8fafc; }")
         top.addWidget(self.disk_combo)
 
         bench_btn = QPushButton("  Run Benchmark")
@@ -1507,7 +1676,7 @@ class PerformancePage(QWidget):
             ("IOPS", "0", "#7c3aed"),
             ("Latency", "0.0 ms", "#ea580c"),
             ("Queue Depth", "0.0", "#0891b2"),
-            ("Temperature", "38°C", "#16a34a"),
+            ("Temperature", "Unavailable", "#64748b"),
         ]:
             card = self._make_stat_card(name, val, color)
             self._stat_labels[name] = card.findChild(QLabel, "val")
@@ -1518,13 +1687,13 @@ class PerformancePage(QWidget):
         mid.setSpacing(14)
 
         bars_frame = QFrame()
-        bars_frame.setStyleSheet("QFrame { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }")
+        bars_frame.setObjectName("dialogCard")
         bars_layout = QVBoxLayout(bars_frame)
         bars_layout.setContentsMargins(16, 14, 16, 14)
         bars_layout.setSpacing(12)
 
         bars_hdr = QLabel("Live I/O Metrics")
-        bars_hdr.setStyleSheet("font-size: 14px; font-weight: bold; color: #1e293b; border: none;")
+        bars_hdr.setStyleSheet("font-size: 14px; font-weight: bold; border: none;")
         bars_layout.addWidget(bars_hdr)
 
         self._bars = {}
@@ -1539,14 +1708,14 @@ class PerformancePage(QWidget):
             row = QHBoxLayout()
             lbl = QLabel(label)
             lbl.setFixedWidth(135)
-            lbl.setStyleSheet("font-size: 12px; color: #475569; border: none;")
+            lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
             row.addWidget(lbl)
             bar = QProgressBar()
             bar.setRange(0, 100)
             bar.setValue(0)
             bar.setTextVisible(False)
             bar.setFixedHeight(10)
-            bar.setStyleSheet(f"QProgressBar {{ background: #f1f5f9; border-radius: 5px; border: none; }} QProgressBar::chunk {{ background: {color}; border-radius: 5px; }}")
+            bar.setStyleSheet(f"QProgressBar {{ border-radius: 5px; border: none; }} QProgressBar::chunk {{ background: {color}; border-radius: 5px; }}")
             row.addWidget(bar, 1)
             val_lbl = QLabel("0.0 MB/s" if maxv == 600 else "0")
             val_lbl.setFixedWidth(85)
@@ -1560,14 +1729,31 @@ class PerformancePage(QWidget):
         mid.addWidget(bars_frame, 3)
 
         smart_frame = QFrame()
-        smart_frame.setStyleSheet("QFrame { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }")
+        smart_frame.setObjectName("dialogCard")
         smart_layout = QVBoxLayout(smart_frame)
         smart_layout.setContentsMargins(14, 14, 14, 14)
         smart_layout.setSpacing(8)
 
+        smart_hdr_row = QHBoxLayout()
         smart_hdr = QLabel("S.M.A.R.T. Attributes")
-        smart_hdr.setStyleSheet("font-size: 14px; font-weight: bold; color: #1e293b; border: none;")
-        smart_layout.addWidget(smart_hdr)
+        smart_hdr.setStyleSheet("font-size: 14px; font-weight: bold; border: none;")
+        smart_hdr_row.addWidget(smart_hdr)
+        smart_hdr_row.addStretch()
+
+        self.retry_elev_btn = QPushButton("Retry with Elevated Access")
+        self.retry_elev_btn.setFixedHeight(24)
+        self.retry_elev_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_elev_btn.setStyleSheet("""
+            QPushButton {
+                background: #fff7ed; color: #c2410c; border: 1px solid #fdba74;
+                border-radius: 4px; font-size: 10px; font-weight: bold; padding: 0 8px;
+            }
+            QPushButton:hover { background: #ffedd5; }
+        """)
+        self.retry_elev_btn.clicked.connect(self._on_retry_elevated_access)
+        self.retry_elev_btn.setVisible(False)
+        smart_hdr_row.addWidget(self.retry_elev_btn)
+        smart_layout.addLayout(smart_hdr_row)
 
         self.smart_table = QTableWidget(0, 3)
         self.smart_table.setHorizontalHeaderLabels(["Attribute", "Value", "Status"])
@@ -1575,46 +1761,41 @@ class PerformancePage(QWidget):
         self.smart_table.verticalHeader().setVisible(False)
         self.smart_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.smart_table.setSelectionMode(QTableWidget.NoSelection)
-        self.smart_table.setStyleSheet("""
-            QTableWidget { border: none; font-size: 12px; background: white; }
-            QHeaderView::section { background: #f8fafc; font-weight: bold; border: none; padding: 6px; font-size: 11px; color: #475569; }
-            QTableWidget::item { padding: 4px; }
-        """)
         smart_layout.addWidget(self.smart_table, 1)
 
         health_row = QHBoxLayout()
         health_lbl = QLabel("Overall Health:")
-        health_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #334155; border: none;")
+        health_lbl.setStyleSheet("font-weight: 600; font-size: 12px; border: none;")
         health_row.addWidget(health_lbl)
         self.health_bar = QProgressBar()
         self.health_bar.setRange(0, 100)
-        self.health_bar.setValue(100)
+        self.health_bar.setValue(0)
         self.health_bar.setTextVisible(False)
         self.health_bar.setFixedHeight(10)
-        self.health_bar.setStyleSheet("QProgressBar { background: #e2e8f0; border-radius: 5px; border: none; } QProgressBar::chunk { background: #16a34a; border-radius: 5px; }")
+        self.health_bar.setStyleSheet("QProgressBar { border-radius: 5px; border: none; } QProgressBar::chunk { background: #16a34a; border-radius: 5px; }")
         health_row.addWidget(self.health_bar, 1)
-        self.health_pct = QLabel("100%")
-        self.health_pct.setStyleSheet("color: #16a34a; font-weight: bold; font-size: 12px; border: none;")
+        self.health_pct = QLabel("Unavailable")
+        self.health_pct.setStyleSheet("color: #64748b; font-weight: bold; font-size: 12px; border: none;")
         health_row.addWidget(self.health_pct)
         smart_layout.addLayout(health_row)
         mid.addWidget(smart_frame, 2)
         root.addLayout(mid, 1)
 
         hist_frame = QFrame()
-        hist_frame.setStyleSheet("QFrame { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }")
+        hist_frame.setObjectName("dialogCard")
         hist_layout = QVBoxLayout(hist_frame)
         hist_layout.setContentsMargins(14, 12, 14, 12)
         hist_layout.setSpacing(8)
 
         hist_hdr = QHBoxLayout()
         hist_title = QLabel("Benchmark History")
-        hist_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+        hist_title.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
         hist_hdr.addWidget(hist_title)
         hist_hdr.addStretch()
         clear_btn = QPushButton("Clear History")
         clear_btn.setFixedHeight(26)
         clear_btn.setCursor(Qt.PointingHandCursor)
-        clear_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 4px; background: white; color: #475569; font-size: 11px; padding: 0 10px; } QPushButton:hover { background: #f8fafc; }")
+        clear_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 4px; background: transparent; color: #64748b; font-size: 11px; padding: 0 10px; }")
         clear_btn.clicked.connect(self._clear_history)
         hist_hdr.addWidget(clear_btn)
         hist_layout.addLayout(hist_hdr)
@@ -1625,17 +1806,13 @@ class PerformancePage(QWidget):
         self.hist_table.verticalHeader().setVisible(False)
         self.hist_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.hist_table.setFixedHeight(125)
-        self.hist_table.setStyleSheet("""
-            QTableWidget { border: none; font-size: 12px; }
-            QHeaderView::section { background: #f8fafc; font-weight: bold; border: none; padding: 5px; font-size: 11px; color: #475569; }
-            QTableWidget::item { padding: 4px; }
-        """)
         hist_layout.addWidget(self.hist_table)
         root.addWidget(hist_frame)
 
     def _make_stat_card(self, name, val, color):
         card = QFrame()
-        card.setStyleSheet(f"QFrame {{ background: #f8fafc; border-radius: 6px; border: 1px solid #e2e8f0; border-top: 3px solid {color}; }}")
+        card.setObjectName("dialogCard")
+        card.setStyleSheet(f"QFrame#dialogCard {{ border-top: 3px solid {color}; }}")
         card.setMinimumHeight(68)
         vb = QVBoxLayout(card)
         vb.setContentsMargins(12, 8, 12, 8)
@@ -1657,6 +1834,16 @@ class PerformancePage(QWidget):
         if not self._selected_disk_device:
             return
         res = self.performance_service.run_benchmark(self._selected_disk_device)
+        self._last_bench[self._selected_disk_device] = res
+        self._perf_data["read"] = float(res.get("sequential_read_mb_s", 0.0) or 0.0)
+        self._perf_data["write"] = float(res.get("sequential_write_mb_s", 0.0) or 0.0)
+        self._perf_data["rand_read"] = float(res.get("random_4k_read_mb_s", 0.0) or 0.0)
+        self._perf_data["rand_write"] = float(res.get("random_4k_write_mb_s", 0.0) or 0.0)
+
+        report = self.performance_service.get_smart_report(self._selected_disk_device)
+        score = report.get("health_score")
+        health_txt = f"{int(score)}%" if score is not None else "Unavailable"
+
         row = self.hist_table.rowCount()
         self.hist_table.insertRow(row)
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1665,9 +1852,10 @@ class PerformancePage(QWidget):
         self.hist_table.setItem(row, 1, QTableWidgetItem(disk_name))
         self.hist_table.setItem(row, 2, QTableWidgetItem(f"{res['sequential_read_mb_s']:.1f} MB/s"))
         self.hist_table.setItem(row, 3, QTableWidgetItem(f"{res['sequential_write_mb_s']:.1f} MB/s"))
-        hi = QTableWidgetItem("100%")
-        hi.setForeground(QColor("#16a34a"))
+        hi = QTableWidgetItem(health_txt)
+        hi.setForeground(QColor("#16a34a") if score is not None and score >= 80 else QColor("#64748b"))
         self.hist_table.setItem(row, 4, hi)
+        self._refresh_ui_elements(self.performance_service.get_disk_performance(self._selected_disk_device))
 
 
 class TasksPage(QWidget):
@@ -1687,14 +1875,14 @@ class TasksPage(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         top = QHBoxLayout()
         title = QLabel("Pending Tasks & Activity Log")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         top.addWidget(title)
         top.addStretch()
 
@@ -1713,7 +1901,7 @@ class TasksPage(QWidget):
         self.clear_queue_btn = QPushButton("Clear Queue")
         self.clear_queue_btn.setFixedHeight(32)
         self.clear_queue_btn.setCursor(Qt.PointingHandCursor)
-        self.clear_queue_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 5px; background: white; color: #475569; font-weight: 600; font-size: 12px; padding: 0 12px; } QPushButton:hover { background: #f8fafc; }")
+        self.clear_queue_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 5px; background: transparent; color: #64748b; font-weight: 600; font-size: 12px; padding: 0 12px; }")
         self.clear_queue_btn.clicked.connect(self.clearQueueRequested.emit)
         top.addWidget(self.clear_queue_btn)
         root.addLayout(top)
@@ -1728,8 +1916,9 @@ class TasksPage(QWidget):
             ("Failed", "#dc2626"),
         ]:
             chip = QFrame()
+            chip.setObjectName("dialogCard")
             chip.setFixedHeight(54)
-            chip.setStyleSheet(f"QFrame {{ background: #f8fafc; border-radius: 6px; border: 1px solid #e2e8f0; border-left: 4px solid {color}; }}")
+            chip.setStyleSheet(f"QFrame#dialogCard {{ border-left: 4px solid {color}; }}")
             hb = QHBoxLayout(chip)
             hb.setContentsMargins(14, 6, 14, 6)
             cnt = QLabel("0")
@@ -1744,12 +1933,12 @@ class TasksPage(QWidget):
         root.addLayout(summary)
 
         active_frame = QFrame()
-        active_frame.setStyleSheet("QFrame { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }")
+        active_frame.setObjectName("dialogCard")
         af_layout = QVBoxLayout(active_frame)
         af_layout.setContentsMargins(14, 12, 14, 12)
         af_layout.setSpacing(8)
         af_title = QLabel("Task Queue")
-        af_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+        af_title.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
         af_layout.addWidget(af_title)
 
         self._active_tasks_layout = af_layout
@@ -1760,25 +1949,25 @@ class TasksPage(QWidget):
         root.addWidget(active_frame)
 
         log_frame = QFrame()
-        log_frame.setStyleSheet("QFrame { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }")
+        log_frame.setObjectName("dialogCard")
         log_layout = QVBoxLayout(log_frame)
         log_layout.setContentsMargins(14, 12, 14, 12)
         log_layout.setSpacing(8)
 
         log_hdr = QHBoxLayout()
         log_title = QLabel("Operation History")
-        log_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+        log_title.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
         log_hdr.addWidget(log_title)
         log_hdr.addStretch()
         export_btn = QPushButton("Export Log")
         export_btn.setFixedHeight(26)
         export_btn.setCursor(Qt.PointingHandCursor)
-        export_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 4px; background: white; color: #475569; font-size: 11px; padding: 0 10px; }")
+        export_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 4px; background: transparent; color: #64748b; font-size: 11px; padding: 0 10px; }")
         export_btn.clicked.connect(self._export_log)
         clear_log_btn = QPushButton("Clear Log")
         clear_log_btn.setFixedHeight(26)
         clear_log_btn.setCursor(Qt.PointingHandCursor)
-        clear_log_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 4px; background: white; color: #475569; font-size: 11px; padding: 0 10px; }")
+        clear_log_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 4px; background: transparent; color: #64748b; font-size: 11px; padding: 0 10px; }")
         clear_log_btn.clicked.connect(self.clear_history)
         log_hdr.addWidget(export_btn)
         log_hdr.addWidget(clear_log_btn)
@@ -1789,24 +1978,19 @@ class TasksPage(QWidget):
         self.log_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.log_table.setStyleSheet("""
-            QTableWidget { border: none; font-size: 12px; }
-            QHeaderView::section { background: #f8fafc; font-weight: bold; border: none; padding: 6px; font-size: 11px; color: #475569; }
-            QTableWidget::item { padding: 5px; }
-        """)
         log_layout.addWidget(self.log_table, 1)
         root.addWidget(log_frame, 1)
         self.refresh_view()
 
     def _make_task_row(self, title_txt, disk, pct, status, color, queued_obj=None):
         row = QFrame()
-        row.setStyleSheet("QFrame { background: #f8fafc; border-radius: 5px; border: 1px solid #e2e8f0; }")
+        row.setObjectName("dialogCard")
         rl = QHBoxLayout(row)
         rl.setContentsMargins(12, 8, 12, 8)
         rl.setSpacing(10)
 
         op_lbl = QLabel(title_txt)
-        op_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #1e293b; border: none;")
+        op_lbl.setStyleSheet("font-size: 12px; font-weight: 600; border: none;")
         rl.addWidget(op_lbl, 2)
 
         prog = QProgressBar()
@@ -1815,7 +1999,7 @@ class TasksPage(QWidget):
         prog.setTextVisible(False)
         prog.setFixedHeight(8)
         prog.setFixedWidth(130)
-        prog.setStyleSheet(f"QProgressBar {{ background: #e2e8f0; border-radius: 4px; border: none; }} QProgressBar::chunk {{ background: {color}; border-radius: 4px; }}")
+        prog.setStyleSheet(f"QProgressBar {{ border-radius: 4px; border: none; }} QProgressBar::chunk {{ background: {color}; border-radius: 4px; }}")
         rl.addWidget(prog)
 
         st_lbl = QLabel(status)
@@ -1826,7 +2010,7 @@ class TasksPage(QWidget):
             rm_btn = QPushButton("Remove")
             rm_btn.setFixedHeight(24)
             rm_btn.setCursor(Qt.PointingHandCursor)
-            rm_btn.setStyleSheet("QPushButton { background: white; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 11px; color: #dc2626; padding: 0 8px; }")
+            rm_btn.setStyleSheet("QPushButton { background: transparent; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 11px; color: #dc2626; padding: 0 8px; }")
             rm_btn.clicked.connect(lambda _, q=queued_obj: self.removeRequested.emit(q))
             rl.addWidget(rm_btn)
         return row
@@ -1906,13 +2090,13 @@ class SettingsPage(QWidget):
         self._load_into_widgets()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         title = QLabel("Settings & Preferences")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(title)
 
         tab_row = QHBoxLayout()
@@ -1933,15 +2117,15 @@ class SettingsPage(QWidget):
             btn.setChecked(i == 0)
             btn.setFixedHeight(32)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setIcon(load_svg_icon(icon_name, "#ffffff" if i == 0 else "#475569", 14))
+            btn.setIcon(load_svg_icon(icon_name, "#ffffff" if i == 0 else "#64748b", 14))
             btn.clicked.connect(lambda _, idx=i: self._switch_tab(idx))
             btn.setStyleSheet("""
                 QPushButton {
-                    border: 1px solid #e2e8f0; border-radius: 5px;
-                    background: #f8fafc; color: #475569; font-size: 12px; font-weight: 600; padding: 0 12px;
+                    border: 1px solid #cbd5e1; border-radius: 5px;
+                    background: transparent; color: #64748b; font-size: 12px; font-weight: 600; padding: 0 12px;
                 }
-                QPushButton:checked { background: #6ba2f7; color: white; border-color: #6ba2f7; }
-                QPushButton:hover:!checked { background: #f1f5f9; }
+                QPushButton:checked { background: #2d7fea; color: white; border-color: #2d7fea; }
+                QPushButton:hover:!checked { background: rgba(148, 163, 184, 0.14); }
             """)
             tab_row.addWidget(btn)
             self._tab_btns.append(btn)
@@ -1961,7 +2145,7 @@ class SettingsPage(QWidget):
         reset_btn = QPushButton("Reset to Defaults")
         reset_btn.setFixedHeight(34)
         reset_btn.setCursor(Qt.PointingHandCursor)
-        reset_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 5px; background: white; color: #475569; font-weight: 600; font-size: 12px; padding: 0 16px; } QPushButton:hover { background: #f8fafc; }")
+        reset_btn.setStyleSheet("QPushButton { border: 1px solid #cbd5e1; border-radius: 5px; background: transparent; color: #64748b; font-weight: 600; font-size: 12px; padding: 0 16px; }")
         save_btn = QPushButton("Save Settings")
         save_btn.setFixedHeight(34)
         save_btn.setCursor(Qt.PointingHandCursor)
@@ -1977,7 +2161,7 @@ class SettingsPage(QWidget):
         icons = ["settings", "performance", "info", "backup", "hide_partition", "info"]
         for i, btn in enumerate(self._tab_btns):
             btn.setChecked(i == idx)
-            btn.setIcon(load_svg_icon(icons[i], "#ffffff" if i == idx else "#475569", 14))
+            btn.setIcon(load_svg_icon(icons[i], "#ffffff" if i == idx else "#64748b", 14))
 
     def _load_into_widgets(self):
         saved = self.settings_service.all()
@@ -1985,53 +2169,59 @@ class SettingsPage(QWidget):
             if key not in saved:
                 continue
             val = saved[key]
-            w = info['widget']
-            if info['type'] == 'toggle':
+            w = info["widget"]
+            if info["type"] == "toggle":
                 w.setChecked(bool(val))
-                info['refresh'](bool(val))
-            elif info['type'] == 'combo':
+                info["refresh"](bool(val))
+            elif info["type"] == "combo":
                 idx = w.findText(str(val))
                 if idx >= 0:
                     w.setCurrentIndex(idx)
+                elif key == "backup_destination" and str(val).strip():
+                    w.insertItem(0, str(val))
+                    w.setCurrentIndex(0)
 
     def _save_settings(self):
         payload = self.settings_service.all()
         for key, info in self._setting_widgets.items():
-            w = info['widget']
-            payload[key] = w.isChecked() if info['type'] == 'toggle' else w.currentText()
+            w = info["widget"]
+            payload[key] = w.isChecked() if info["type"] == "toggle" else w.currentText()
         self.settings_service.save(payload)
         CustomMessageBox("Settings Saved", "Preferences have been saved.", self).exec_()
 
     def _reset_settings(self):
-        self.settings_service.reset()
+        saved = self.settings_service.reset()
         for key, info in self._setting_widgets.items():
-            w = info['widget']
-            if info['type'] == 'toggle':
-                w.setChecked(info['default'])
-                info['refresh'](info['default'])
-            elif info['type'] == 'combo':
-                w.setCurrentIndex(info['default'])
+            w = info["widget"]
+            if info["type"] == "toggle":
+                val = bool(saved.get(key, info["default"]))
+                w.setChecked(val)
+                info["refresh"](val)
+            elif info["type"] == "combo":
+                target_val = str(saved.get(key, ""))
+                idx = w.findText(target_val)
+                w.setCurrentIndex(idx if idx >= 0 else info["default"])
         CustomMessageBox("Settings Reset", "All preferences reset to defaults.", self).exec_()
 
     def _card(self):
         f = QFrame()
-        f.setStyleSheet("QFrame { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }")
+        f.setObjectName("dialogCard")
         return f
 
     def _section(self, title):
         lbl = QLabel(title)
-        lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+        lbl.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
         return lbl
 
     def _toggle_row(self, key, label, subtitle="", checked=False):
         row = QFrame()
-        row.setStyleSheet("QFrame { background: #f8fafc; border-radius: 5px; border: 1px solid #e2e8f0; }")
+        row.setObjectName("dialogCard")
         rl = QHBoxLayout(row)
         rl.setContentsMargins(14, 9, 14, 9)
         txt = QVBoxLayout()
         txt.setSpacing(1)
         l = QLabel(label)
-        l.setStyleSheet("font-size: 12px; font-weight: 600; color: #1e293b; border: none;")
+        l.setStyleSheet("font-size: 12px; font-weight: 600; border: none;")
         txt.addWidget(l)
         if subtitle:
             s = QLabel(subtitle)
@@ -2046,31 +2236,31 @@ class SettingsPage(QWidget):
         tog.setCursor(Qt.PointingHandCursor)
 
         def _refresh(chk, b=tog):
-            b.setStyleSheet(f"QPushButton {{ background: {'#2d7fea' if chk else '#cbd5e1'}; border-radius: 12px; border: none; color: white; font-size: 10px; font-weight: bold; }}")
+            b.setStyleSheet(f"QPushButton {{ background: {'#2d7fea' if chk else '#64748b'}; border-radius: 12px; border: none; color: white; font-size: 10px; font-weight: bold; }}")
             b.setText("ON" if chk else "OFF")
 
         tog.clicked.connect(lambda: _refresh(tog.isChecked()))
         _refresh(checked)
         rl.addWidget(tog)
-        self._setting_widgets[key] = {'widget': tog, 'type': 'toggle', 'default': checked, 'refresh': _refresh}
+        self._setting_widgets[key] = {"widget": tog, "type": "toggle", "default": checked, "refresh": _refresh}
         return row
 
-    def _combo_row(self, key, label, options, current=0):
+    def _combo_row(self, key, label, options, current=0, editable=False):
         row = QFrame()
-        row.setStyleSheet("QFrame { background: #f8fafc; border-radius: 5px; border: 1px solid #e2e8f0; }")
+        row.setObjectName("dialogCard")
         rl = QHBoxLayout(row)
         rl.setContentsMargins(14, 9, 14, 9)
         lbl = QLabel(label)
-        lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #1e293b; border: none;")
+        lbl.setStyleSheet("font-size: 12px; font-weight: 600; border: none;")
         rl.addWidget(lbl, 1)
         cmb = QComboBox()
+        cmb.setEditable(editable)
         cmb.addItems(options)
         cmb.setCurrentIndex(current)
-        cmb.setFixedWidth(200)
+        cmb.setFixedWidth(220)
         cmb.setFixedHeight(28)
-        cmb.setStyleSheet("QComboBox { border: 1px solid #cbd5e1; border-radius: 4px; background: white; padding: 0 8px; font-size: 12px; }")
         rl.addWidget(cmb)
-        self._setting_widgets[key] = {'widget': cmb, 'type': 'combo', 'default': current}
+        self._setting_widgets[key] = {"widget": cmb, "type": "combo", "default": current}
         return row
 
     def _build_general_tab(self):
@@ -2078,6 +2268,7 @@ class SettingsPage(QWidget):
         w.setWidgetResizable(True)
         w.setFrameShape(QFrame.NoFrame)
         inner = QWidget()
+        inner.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(inner)
         vb.setSpacing(12)
         c1 = self._card()
@@ -2100,6 +2291,7 @@ class SettingsPage(QWidget):
         w.setWidgetResizable(True)
         w.setFrameShape(QFrame.NoFrame)
         inner = QWidget()
+        inner.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(inner)
         vb.setSpacing(12)
         c1 = self._card()
@@ -2108,8 +2300,8 @@ class SettingsPage(QWidget):
         l1.setSpacing(8)
         l1.addWidget(self._section("Disk & File System Defaults"))
         l1.addWidget(self._combo_row("cluster_size", "Default cluster size", ["4 KB (Recommended)", "8 KB", "16 KB", "32 KB"], 0))
-        l1.addWidget(self._combo_row("filesystem_default", "Default file system", ["NTFS", "EXT4", "FAT32", "exFAT"], 0))
-        l1.addWidget(self._toggle_row("fast_scan", "Fast scan mode", "Use quick sector check during diagnostics", False))
+        l1.addWidget(self._combo_row("filesystem_default", "Default file system", ["EXT4", "NTFS", "FAT32", "exFAT"], 0))
+        l1.addWidget(self._toggle_row("fast_scan", "Fast scan mode", "Use quick sector check during diagnostics", True))
         vb.addWidget(c1)
         vb.addStretch()
         w.setWidget(inner)
@@ -2120,6 +2312,7 @@ class SettingsPage(QWidget):
         w.setWidgetResizable(True)
         w.setFrameShape(QFrame.NoFrame)
         inner = QWidget()
+        inner.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(inner)
         vb.setSpacing(12)
         c1 = self._card()
@@ -2140,6 +2333,7 @@ class SettingsPage(QWidget):
         w.setWidgetResizable(True)
         w.setFrameShape(QFrame.NoFrame)
         inner = QWidget()
+        inner.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(inner)
         vb.setSpacing(12)
         c1 = self._card()
@@ -2149,7 +2343,9 @@ class SettingsPage(QWidget):
         l1.addWidget(self._section("Snapshots & Backup"))
         l1.addWidget(self._toggle_row("pre_operation_snapshots", "Enable pre-operation snapshots", "Create metadata snapshot before destructive actions", True))
         l1.addWidget(self._toggle_row("compress_backups", "Compress partition images", "Reduce image footprint during backup", True))
-        l1.addWidget(self._combo_row("backup_destination", "Default destination", ["Local Drive", "External USB", "Network Share"], 0))
+        default_dir = self.settings_service.get("backup_destination", "")
+        opts = [o for o in [default_dir, "Local Drive", "External USB", "Network Share"] if o]
+        l1.addWidget(self._combo_row("backup_destination", "Default destination", opts, 0, editable=True))
         vb.addWidget(c1)
         vb.addStretch()
         w.setWidget(inner)
@@ -2160,6 +2356,7 @@ class SettingsPage(QWidget):
         w.setWidgetResizable(True)
         w.setFrameShape(QFrame.NoFrame)
         inner = QWidget()
+        inner.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(inner)
         vb.setSpacing(12)
         c1 = self._card()
@@ -2177,6 +2374,7 @@ class SettingsPage(QWidget):
 
     def _build_about_tab(self):
         w = QWidget()
+        w.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(w)
         c1 = self._card()
         l1 = QVBoxLayout(c1)
@@ -2196,7 +2394,7 @@ class SettingsPage(QWidget):
             kl.setFixedWidth(130)
             kl.setStyleSheet("color: #64748b; font-size: 12px; border: none;")
             vl = QLabel(v)
-            vl.setStyleSheet("color: #1e293b; font-size: 12px; font-weight: 600; border: none;")
+            vl.setStyleSheet("font-size: 12px; font-weight: 600; border: none;")
             row.addWidget(kl)
             row.addWidget(vl, 1)
             l1.addLayout(row)
@@ -2205,24 +2403,79 @@ class SettingsPage(QWidget):
         return w
 
 
+class _ConverterWorker(QThread):
+    """Execute disk/filesystem conversions in a worker thread with progress callbacks."""
+
+    progressUpdated = pyqtSignal(int, str)
+    finished = pyqtSignal(dict)
+
+    def __init__(self, disk_id: str, src: str, dst: str, disk_obj=None, confirm_physical: bool = False):
+        super().__init__()
+        self.disk_id = disk_id
+        self.src = src
+        self.dst = dst
+        self.disk_obj = disk_obj
+        self.confirm_physical = confirm_physical
+
+    def run(self):
+        store = DiskStateStore.get_instance()
+        if (self.src, self.dst) == ("MBR", "MBR✓"):
+            op = RebuildMBROperation(self.disk_id)
+        elif self.src in {"MBR", "GPT", "DYN", "BSC"} and self.dst in {"MBR", "GPT", "DYN", "BSC"}:
+            op = ConvertDiskOperation(self.disk_id, self.src.lower(), self.dst.lower())
+        else:
+            part_label = None
+            if self.disk_obj:
+                for p in (self.disk_obj.partitions or []):
+                    if p.get("type") != "Unallocated" and not p.get("system"):
+                        part_label = p.get("device")
+                        break
+            if not part_label:
+                self.finished.emit({
+                    "success": False,
+                    "message": f"No eligible partition found on {self.disk_id} to convert to {self.dst}.",
+                })
+                return
+            op = FormatPartitionOperation(self.disk_id, part_label, self.dst, quick=True)
+
+        op.on_progress(
+            lambda p: self.progressUpdated.emit(
+                int(round(max(0.0, min(1.0, p)) * 100)),
+                getattr(op, "current_step", f"Converting {self.src} -> {self.dst}..."),
+            )
+        )
+        res = op.execute()
+        if res.success and getattr(op, "operation_name", "") != "Rebuild MBR":
+            store.save_snapshot(f"conv-{self.disk_id}")
+        self.finished.emit({
+            "success": bool(res.success),
+            "message": res.message,
+            "data": res.data,
+        })
+
+
 class DiskConverterPage(QWidget):
-    """DiskMan Disk Converter page."""
+    """DiskMan Disk Converter page with Queue and live Convert Now execution."""
+
+    conversionCompleted = pyqtSignal(str, str, str, dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._queue_conversion_callback = None
         self._preview_conversion_callback = None
         self._disks = []
+        self._conv_cards = []
+        self._conv_worker = None
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         title = QLabel("Disk Converter")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(title)
 
         sub = QLabel("Convert partition tables (MBR ↔ GPT) or filesystems (FAT32 ↔ NTFS) without data loss.")
@@ -2234,19 +2487,20 @@ class DiskConverterPage(QWidget):
         self._converter_stats = {}
         for key, title_txt, value_txt, accent in [
             ("supported", "Supported Modes", "8 Types", "#2d7fea"),
-            ("selected", "Selected Mode", "MBR to GPT", "#334155"),
+            ("selected", "Selected Mode", "MBR to GPT", "#2d7fea"),
             ("pending", "Pending Tasks", "0 Queued", "#f59e0b"),
             ("safety", "Safety Level", "Backup Recommended", "#16a34a"),
         ]:
             card = QFrame()
-            card.setStyleSheet(f"QFrame {{ background: #f8fafc; border: 1px solid #e2e8f0; border-top: 3px solid {accent}; border-radius: 6px; }}")
+            card.setObjectName("dialogCard")
+            card.setStyleSheet(f"QFrame#dialogCard {{ border-top: 3px solid {accent}; }}")
             l = QVBoxLayout(card)
             l.setContentsMargins(12, 10, 12, 10)
             l.setSpacing(2)
             t = QLabel(title_txt)
             t.setStyleSheet("font-size: 11px; color: #64748b; font-weight: 600; border: none;")
             v = QLabel(value_txt)
-            v.setStyleSheet("font-size: 14px; color: #1e293b; font-weight: bold; border: none;")
+            v.setStyleSheet("font-size: 14px; font-weight: bold; border: none;")
             l.addWidget(t)
             l.addWidget(v)
             self._converter_stats[key] = v
@@ -2275,6 +2529,7 @@ class DiskConverterPage(QWidget):
 
         for idx, (btn_id, title_txt, desc, color, src, dst) in enumerate(conversion_options):
             card = self._make_conversion_card(btn_id, title_txt, desc, color, src, dst)
+            self._conv_cards.append(card)
             (left_col if idx % 2 == 0 else right_col).addWidget(card)
         left_col.addStretch()
         right_col.addStretch()
@@ -2286,16 +2541,18 @@ class DiskConverterPage(QWidget):
         self._update_converter_stats(0)
 
         action_bar = QFrame()
-        action_bar.setStyleSheet("QFrame { background: #f8fafc; border-radius: 6px; border: 1px solid #e2e8f0; }")
-        ab_layout = QHBoxLayout(action_bar)
-        ab_layout.setContentsMargins(14, 10, 14, 10)
-        ab_layout.setSpacing(12)
+        action_bar.setObjectName("dialogCard")
+        ab_outer = QVBoxLayout(action_bar)
+        ab_outer.setContentsMargins(14, 10, 14, 10)
+        ab_outer.setSpacing(8)
+
+        ab_layout = QHBoxLayout()
+        ab_layout.setSpacing(10)
         ab_layout.addWidget(QLabel("Target disk:"))
 
         self.disk_combo = QComboBox()
-        self.disk_combo.setFixedWidth(320)
+        self.disk_combo.setFixedWidth(300)
         self.disk_combo.setFixedHeight(32)
-        self.disk_combo.setStyleSheet("QComboBox { border: 1px solid #cbd5e1; border-radius: 5px; padding: 0 10px; font-size: 12px; background: white; }")
         self.disk_combo.currentIndexChanged.connect(self._refresh_target_preview)
         ab_layout.addWidget(self.disk_combo)
         ab_layout.addStretch()
@@ -2303,21 +2560,57 @@ class DiskConverterPage(QWidget):
         self.preview_btn = QPushButton("Preview Changes")
         self.preview_btn.setFixedHeight(32)
         self.preview_btn.setCursor(Qt.PointingHandCursor)
-        self.preview_btn.setStyleSheet("QPushButton { border: 1px solid #2d7fea; border-radius: 5px; background: white; color: #2d7fea; font-weight: bold; font-size: 12px; padding: 0 14px; } QPushButton:hover { background: #eff6ff; }")
+        self.preview_btn.setStyleSheet("QPushButton { border: 1px solid #2d7fea; border-radius: 5px; background: transparent; color: #2d7fea; font-weight: bold; font-size: 12px; padding: 0 14px; }")
         self.preview_btn.clicked.connect(self._on_preview_clicked)
         ab_layout.addWidget(self.preview_btn)
 
         self.queue_btn = QPushButton("Queue Conversion")
         self.queue_btn.setFixedHeight(32)
         self.queue_btn.setCursor(Qt.PointingHandCursor)
-        self.queue_btn.setStyleSheet("QPushButton { background: #2d7fea; color: white; border: none; border-radius: 5px; font-weight: bold; font-size: 12px; padding: 0 16px; } QPushButton:hover { background: #1d6fd8; }")
+        self.queue_btn.setStyleSheet("QPushButton { border: 1px solid #2d7fea; border-radius: 5px; background: rgba(45, 127, 234, 0.12); color: #2d7fea; font-weight: bold; font-size: 12px; padding: 0 14px; }")
         self.queue_btn.clicked.connect(self._on_queue_clicked)
         ab_layout.addWidget(self.queue_btn)
+
+        self.convert_now_btn = QPushButton("Convert Now")
+        self.convert_now_btn.setFixedHeight(32)
+        self.convert_now_btn.setCursor(Qt.PointingHandCursor)
+        self.convert_now_btn.setStyleSheet("QPushButton { background: #2d7fea; color: white; border: none; border-radius: 5px; font-weight: bold; font-size: 12px; padding: 0 16px; } QPushButton:hover { background: #1d6fd8; } QPushButton:disabled { background: #93c5fd; }")
+        self.convert_now_btn.clicked.connect(self._on_convert_now_clicked)
+        ab_layout.addWidget(self.convert_now_btn)
+        ab_outer.addLayout(ab_layout)
+
+        self.conv_prog_wrap = QFrame()
+        self.conv_prog_wrap.setStyleSheet("border: none; background: transparent;")
+        cpw = QHBoxLayout(self.conv_prog_wrap)
+        cpw.setContentsMargins(0, 0, 0, 0)
+        cpw.setSpacing(10)
+        self.conv_status_lbl = QLabel("Ready")
+        self.conv_status_lbl.setStyleSheet("font-size: 11px; color: #64748b; border: none;")
+        self.conv_progress_bar = QProgressBar()
+        self.conv_progress_bar.setRange(0, 100)
+        self.conv_progress_bar.setValue(0)
+        self.conv_progress_bar.setFixedHeight(8)
+        self.conv_progress_bar.setFixedWidth(220)
+        self.conv_progress_bar.setTextVisible(False)
+        cpw.addWidget(self.conv_status_lbl, 1)
+        cpw.addWidget(self.conv_progress_bar)
+        self.conv_prog_wrap.setVisible(False)
+        ab_outer.addWidget(self.conv_prog_wrap)
 
         self.target_preview_layout = QVBoxLayout()
         self.target_preview_layout.setContentsMargins(0, 0, 0, 0)
         root.addLayout(self.target_preview_layout)
         root.addWidget(action_bar)
+
+    def apply_theme(self, theme_setting: str):
+        t = get_theme_tokens(theme_setting)
+        for card in self._conv_cards:
+            card.setStyleSheet(f"""
+                QFrame#converterCard {{ border: 1px solid {t['border']}; border-radius: 6px; background: {t['card_bg']}; }}
+                QFrame#converterCard[selected="true"] {{ border: 2px solid {t['accent']}; background: {t['accent_soft']}; }}
+                QFrame#converterCard:hover {{ border: 1px solid {t['accent_border']}; }}
+            """)
+        self._refresh_target_preview()
 
     def _refresh_target_preview(self):
         while self.target_preview_layout.count():
@@ -2339,14 +2632,15 @@ class DiskConverterPage(QWidget):
         self._converter_stats["safety"].setText("Extra Caution Required" if is_destructive else "Backup Recommended")
 
     def _make_conversion_card(self, btn_id, title_txt, desc, color, src, dst):
+        t = get_theme_tokens(SettingsService().get("theme", "Light (Default)"))
         card = QFrame()
         card.setObjectName("converterCard")
         card.setProperty("selected", btn_id == 0)
         card.setCursor(Qt.PointingHandCursor)
         card.setStyleSheet(f"""
-            QFrame#converterCard {{ border: 1px solid #e2e8f0; border-radius: 6px; background: white; }}
-            QFrame#converterCard[selected="true"] {{ border: 2px solid #2d7fea; background: #eff6ff; }}
-            QFrame#converterCard:hover {{ border: 1px solid #93c5fd; }}
+            QFrame#converterCard {{ border: 1px solid {t['border']}; border-radius: 6px; background: {t['card_bg']}; }}
+            QFrame#converterCard[selected="true"] {{ border: 2px solid {t['accent']}; background: {t['accent_soft']}; }}
+            QFrame#converterCard:hover {{ border: 1px solid {t['accent_border']}; }}
         """)
         hl = QHBoxLayout(card)
         hl.setContentsMargins(12, 10, 12, 10)
@@ -2362,7 +2656,7 @@ class DiskConverterPage(QWidget):
         badge = QFrame()
         badge.setFixedSize(56, 36)
         badge.setStyleSheet(
-            f"QFrame {{ background: {hex_to_rgba(color, 0.10)}; border-radius: 5px; border: 1px solid {hex_to_rgba(color, 0.28)}; }}"
+            f"QFrame {{ background: {hex_to_rgba(color, 0.12)}; border-radius: 5px; border: 1px solid {hex_to_rgba(color, 0.28)}; }}"
         )
         bl = QVBoxLayout(badge)
         bl.setContentsMargins(2, 2, 2, 2)
@@ -2376,12 +2670,12 @@ class DiskConverterPage(QWidget):
 
         txt = QVBoxLayout()
         txt.setSpacing(2)
-        t = QLabel(title_txt)
-        t.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none; background: transparent;")
+        t_lbl = QLabel(title_txt)
+        t_lbl.setStyleSheet("font-size: 13px; font-weight: bold; border: none; background: transparent;")
         d = QLabel(desc)
         d.setWordWrap(True)
         d.setStyleSheet("font-size: 11px; color: #64748b; border: none; background: transparent;")
-        txt.addWidget(t)
+        txt.addWidget(t_lbl)
         txt.addWidget(d)
         hl.addLayout(txt, 1)
         card.mousePressEvent = lambda _e, r=radio: r.setChecked(True)
@@ -2426,6 +2720,58 @@ class DiskConverterPage(QWidget):
             if isinstance(queued_count, int):
                 self._converter_stats["pending"].setText(f"{queued_count} Queued")
 
+    def _on_convert_now_clicked(self):
+        src, dst = self._selected_conversion()
+        disk_id = self.disk_combo.currentData()
+        if not disk_id:
+            CustomMessageBox("No Disk Selected", "Select a target disk before converting.", self).exec_()
+            return
+        disk_obj = next((d for d in self._disks if d.device == disk_id), None)
+        if DiskStateStore.get_instance().is_protected_target(disk_id):
+            CustomMessageBox(
+                "Protected System Drive",
+                f"{disk_id} contains protected OS or boot partitions and cannot be converted in-place.",
+                self,
+            ).exec_()
+            return
+        confirm = ConfirmOperationDialog(
+            "Confirm Conversion",
+            f"Convert {disk_id} ({src} -> {dst}) now?",
+            "This operation modifies disk metadata or partition tables directly.\nEnsure backups exist before continuing.",
+            warning=True,
+            parent=self,
+        )
+        if confirm.exec_() != QDialog.Accepted:
+            return
+        self.convert_now_btn.setEnabled(False)
+        self.queue_btn.setEnabled(False)
+        self.conv_prog_wrap.setVisible(True)
+        self.conv_progress_bar.setValue(0)
+        self.conv_status_lbl.setText(f"Converting {disk_id}: {src} -> {dst}...")
+
+        self._conv_worker = _ConverterWorker(disk_id, src, dst, disk_obj=disk_obj, confirm_physical=True)
+        self._conv_worker.progressUpdated.connect(self._on_conv_progress)
+        self._conv_worker.finished.connect(lambda res, d=disk_id, s=src, t_dst=dst: self._on_conv_finished(d, s, t_dst, res))
+        self._conv_worker.start()
+
+    def _on_conv_progress(self, pct: int, step: str):
+        self.conv_progress_bar.setValue(max(0, min(100, pct)))
+        if step:
+            self.conv_status_lbl.setText(f"{step} ({pct}%)")
+
+    def _on_conv_finished(self, disk_id: str, src: str, dst: str, res: dict):
+        self.convert_now_btn.setEnabled(True)
+        self.queue_btn.setEnabled(True)
+        ok = bool(res.get("success"))
+        self.conv_progress_bar.setValue(100 if ok else 0)
+        self.conv_status_lbl.setText(res.get("message", "Conversion complete."))
+        self.conversionCompleted.emit(disk_id, src, dst, res)
+        CustomMessageBox(
+            "Conversion Complete" if ok else "Conversion Failed",
+            res.get("message", ""),
+            self,
+        ).exec_()
+
 
 class ToolkitPage(QWidget):
     """DiskMan Toolkit page with categorized utility cards."""
@@ -2436,13 +2782,13 @@ class ToolkitPage(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(12)
 
         title = QLabel("Toolkit")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(title)
         sub = QLabel("All-in-one utilities for disk diagnostics, recovery, optimization, and backup.")
         sub.setStyleSheet("font-size: 12px; color: #64748b;")
@@ -2453,6 +2799,7 @@ class ToolkitPage(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setStyleSheet("background: transparent;")
         inner = QWidget()
+        inner.setObjectName("scrollContentSurface")
         vb = QVBoxLayout(inner)
         vb.setContentsMargins(0, 0, 4, 0)
         vb.setSpacing(14)
@@ -2486,7 +2833,7 @@ class ToolkitPage(QWidget):
 
         for sec_title, accent, tools in sections:
             lbl = QLabel(sec_title)
-            lbl.setStyleSheet(f"font-size: 13px; font-weight: bold; color: #1e293b; padding-left: 8px; border-left: 3px solid {accent};")
+            lbl.setStyleSheet(f"font-size: 13px; font-weight: bold; padding-left: 8px; border-left: 3px solid {accent};")
             vb.addWidget(lbl)
             grid = QHBoxLayout()
             grid.setSpacing(10)
@@ -2500,12 +2847,8 @@ class ToolkitPage(QWidget):
 
     def _tool_card(self, title, desc, color, icon_name):
         card = QFrame()
-        card.setObjectName("toolkitCard")
+        card.setObjectName("dialogCard")
         card.setMinimumHeight(138)
-        card.setStyleSheet("""
-            QFrame#toolkitCard { background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; }
-            QFrame#toolkitCard:hover { border: 1px solid #93c5fd; background: #fafcff; }
-        """)
         vb = QVBoxLayout(card)
         vb.setContentsMargins(12, 12, 12, 12)
         vb.setSpacing(8)
@@ -2519,7 +2862,7 @@ class ToolkitPage(QWidget):
         top.addWidget(ic)
         tl = QLabel(title)
         tl.setWordWrap(True)
-        tl.setStyleSheet("font-size: 12px; font-weight: bold; color: #1e293b; border: none; background: transparent;")
+        tl.setStyleSheet("font-size: 12px; font-weight: bold; border: none; background: transparent;")
         top.addWidget(tl, 1)
         vb.addLayout(top)
 
@@ -2560,12 +2903,6 @@ class MainWindow(QMainWindow):
     def setup_ui(self):
         central_widget = QWidget()
         central_widget.setObjectName("framelessRoot")
-        central_widget.setStyleSheet("""
-            QWidget#framelessRoot {
-                background-color: #ffffff;
-                border: 1px solid #d1d5db;
-            }
-        """)
         self.setCentralWidget(central_widget)
 
         outer_layout = QVBoxLayout(central_widget)
@@ -2602,6 +2939,7 @@ class MainWindow(QMainWindow):
         self.disk_clone_page.cloneCompleted.connect(self._on_direct_clone_completed)
         self.disk_converter_page.set_callbacks(self.queue_conversion, self.preview_conversion)
         self.disk_converter_page.set_disks(self.partition_page.disk_manager.get_physical_disks())
+        self.disk_converter_page.conversionCompleted.connect(self._on_direct_conversion_completed)
         self.recovery_page.recoverQueued.connect(self._on_recovery_wizard_queued)
         self.bootable_page.mediaAction.connect(self._on_bootable_created)
         self.toolkit_page.toolLaunched.connect(self.on_toolkit_tool_launched)
@@ -2609,7 +2947,6 @@ class MainWindow(QMainWindow):
         self.tasks_page.removeRequested.connect(self.partition_page.remove_queued_operation)
         self.tasks_page.clearQueueRequested.connect(self.partition_page.clear_queued_operations)
 
-        # Page indices mapped in _page_buttons
         self._pages = [
             ("Discovery", self.discovery_page),
             ("Partition Manager", self.partition_page),
@@ -2629,20 +2966,40 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.stacked_widget, 1)
         outer_layout.addLayout(main_layout, 1)
 
+        self._settings_cb = self._on_settings_changed
+        SettingsService.subscribe(self._settings_cb)
+        self.apply_theme(SettingsService().get("theme", "Light (Default)"))
+
         # Default active page: Partition Manager (DiskMan Partition Manager view)
         self.change_page(1, self.partition_btn)
 
+    def _on_settings_changed(self, settings: dict):
+        theme_setting = settings.get("theme", "Light (Default)")
+        self.apply_theme(theme_setting)
+        self.partition_page._sync_settings(settings)
+        self.performance_page._sync_settings(settings)
+        self.partition_page.load_disks()
+        self._refresh_all_disk_pages()
+
+    def apply_theme(self, theme_setting: str = "Light (Default)"):
+        apply_theme(self, theme_setting)
+        for _, _, btn in getattr(self, "_nav_buttons", []):
+            btn.update_style(theme_setting)
+        self.partition_page.apply_theme(theme_setting)
+        self.disk_clone_page.apply_theme(theme_setting)
+        self.disk_converter_page.apply_theme(theme_setting)
+        self.bootable_page.apply_theme(theme_setting)
+
+    def closeEvent(self, event):
+        if getattr(self, "_settings_cb", None):
+            SettingsService.unsubscribe(self._settings_cb)
+        super().closeEvent(event)
+
     def _create_title_bar(self):
-        """DiskMan crisp white frameless header bar."""
+        """DiskMan frameless header bar."""
         bar = QFrame()
         bar.setObjectName("topTitleBar")
         bar.setFixedHeight(44)
-        bar.setStyleSheet("""
-            QFrame#topTitleBar {
-                background-color: #ffffff;
-                border-bottom: 1px solid #edf0f5;
-            }
-        """)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(14, 0, 8, 0)
         layout.setSpacing(8)
@@ -2655,7 +3012,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(app_badge)
 
         title_lbl = QLabel("DiskMan Partition Manager")
-        title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #1e293b; border: none;")
+        title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; border: none;")
         layout.addWidget(title_lbl)
 
         edition_badge = QLabel("Tech" if self.safe_mode else "Pro")
@@ -2669,7 +3026,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(edition_badge)
         layout.addStretch()
 
-        # Dynamic DiskMan pill (Safe Mode indicator / Execute Tasks button)
         self.header_pill_btn = QPushButton("Safe Mode" if self.safe_mode else "Ready")
         self.header_pill_btn.setFixedHeight(24)
         self.header_pill_btn.setCursor(Qt.PointingHandCursor)
@@ -2684,7 +3040,6 @@ class MainWindow(QMainWindow):
         self.header_pill_btn.clicked.connect(self._on_header_pill_clicked)
         layout.addWidget(self.header_pill_btn)
 
-        # Header utility icons (Tasks, Notifications bell, Settings box)
         for icon_name, tip, target_name in [
             ("tasks", "Active Tasks Queue", "Active Tasks"),
             ("bell", "System Discovery & Alerts", "Discovery"),
@@ -2695,21 +3050,21 @@ class MainWindow(QMainWindow):
             ub.setToolTip(tip)
             ub.setCursor(Qt.PointingHandCursor)
             ub.setIcon(load_svg_icon(icon_name, "#64748b", 15))
-            ub.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; } QPushButton:hover { background: #f1f5f9; }")
+            ub.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; } QPushButton:hover { background: rgba(148, 163, 184, 0.16); }")
             ub.clicked.connect(lambda _, n=target_name: self._navigate_by_name(n))
             layout.addWidget(ub)
 
         vdiv = QFrame()
         vdiv.setFixedSize(1, 18)
-        vdiv.setStyleSheet("background: #e2e8f0; border: none;")
+        vdiv.setStyleSheet("background: #94a3b8; border: none;")
         layout.addWidget(vdiv)
 
         win_btn_style = """
             QPushButton {
                 background: transparent; border: none; border-radius: 4px;
-                color: #475569; font-size: 13px; font-weight: bold;
+                color: #64748b; font-size: 13px; font-weight: bold;
             }
-            QPushButton:hover { background: #f1f5f9; color: #0f172a; }
+            QPushButton:hover { background: rgba(148, 163, 184, 0.18); }
         """
         min_btn = QPushButton("—")
         min_btn.setFixedSize(32, 28)
@@ -2726,7 +3081,7 @@ class MainWindow(QMainWindow):
         close_btn.setStyleSheet("""
             QPushButton {
                 background: transparent; border: none; border-radius: 4px;
-                color: #475569; font-size: 13px; font-weight: bold;
+                color: #64748b; font-size: 13px; font-weight: bold;
             }
             QPushButton:hover { background: #e81123; color: white; }
         """)
@@ -2743,16 +3098,10 @@ class MainWindow(QMainWindow):
         return bar
 
     def create_sidebar(self):
-        """DiskMan cool-gray left navigation sidebar."""
+        """DiskMan left navigation sidebar."""
         sidebar = QWidget()
         sidebar.setObjectName("leftSidebar")
         sidebar.setFixedWidth(190)
-        sidebar.setStyleSheet("""
-            QWidget#leftSidebar {
-                background-color: #f7f9fc;
-                border-right: 1px solid #edf0f5;
-            }
-        """)
 
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(10, 12, 10, 12)
@@ -2862,6 +3211,18 @@ class MainWindow(QMainWindow):
             datetime.now().strftime("%Y-%m-%d %H:%M"),
             "Disk Clone",
             f"{src_dev} -> {dst_dev}",
+            "Completed",
+            bool(result.get("success")),
+            str(result.get("message", "")),
+        )
+        self.partition_page.load_disks()
+        self._refresh_all_disk_pages()
+
+    def _on_direct_conversion_completed(self, disk_id: str, src: str, dst: str, result: dict):
+        self.tasks_page.record_history(
+            datetime.now().strftime("%Y-%m-%d %H:%M"),
+            f"Convert {src} -> {dst}",
+            disk_id,
             "Completed",
             bool(result.get("success")),
             str(result.get("message", "")),

@@ -1,5 +1,6 @@
 """DiskMan Partition Manager style shared widgets and dedicated pages."""
 import os
+import subprocess
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame,
     QComboBox, QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -12,7 +13,9 @@ from PyQt5.QtGui import (
 
 from core.disk_store import DiskStateStore
 from core.operations.partition_ops.recover_partition import RecoverPartitionOperation
+from core.settings_service import SettingsService
 from core.toolkit import ToolkitService
+from ui.theme import get_theme_tokens
 
 ICONS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "icons", "generated")
 
@@ -243,28 +246,35 @@ class _ModeCard(QFrame):
         txt.addStretch()
         hl.addLayout(txt, 1)
 
+        self._active = selected
         self.set_selected(selected)
 
     def set_selected(self, active: bool):
-        color = "#2d7fea" if active else "#475569"
+        self._active = active
+        t = get_theme_tokens(SettingsService().get("theme", "Light (Default)"))
+        color = t["accent"] if active else t["text_secondary"]
         self._icon_lbl.setPixmap(load_svg_icon(self._icon_name, color, 20).pixmap(20, 20))
         self._icon_lbl.setStyleSheet(
-            f"background: {hex_to_rgba(color, 0.10)}; border-radius: 7px; border: none;"
+            f"background: {hex_to_rgba(color, 0.14)}; border-radius: 7px; border: none;"
         )
+        title_col = (t["accent"] if t["mode"] == "dark" else "#1d4ed8") if active else t["text_primary"]
         self._title_lbl.setStyleSheet(
-            f"font-size: 13px; font-weight: bold; color: {'#1d4ed8' if active else '#1e293b'}; border: none; background: transparent;"
+            f"font-size: 13px; font-weight: bold; color: {title_col}; border: none; background: transparent;"
         )
         self._desc_lbl.setStyleSheet(
-            "font-size: 11px; color: #64748b; border: none; background: transparent;"
+            f"font-size: 11px; color: {t['text_secondary']}; border: none; background: transparent;"
         )
+        bg = t["accent_soft"] if active else t["subtle_bg"]
+        border = f"2px solid {t['accent']}" if active else f"1px solid {t['border']}"
+        hover_border = f"2px solid {t['accent']}" if active else f"1px solid {t['accent_border']}"
         self.setStyleSheet(f"""
             QFrame#modeCard {{
                 border-radius: 6px;
-                background: {'#eff6ff' if active else '#f8fafc'};
-                border: {'2px solid #2d7fea' if active else '1px solid #e2e8f0'};
+                background: {bg};
+                border: {border};
             }}
             QFrame#modeCard:hover {{
-                border: {'2px solid #2d7fea' if active else '1px solid #93c5fd'};
+                border: {hover_border};
             }}
         """)
 
@@ -296,14 +306,6 @@ class DiskManTelemetryChip(QFrame):
         super().__init__(parent)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(32)
-        self.setStyleSheet("""
-            DiskManTelemetryChip {
-                background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;
-            }
-            DiskManTelemetryChip:hover {
-                background: #f1f5f9; border-color: #cbd5e1;
-            }
-        """)
         vl = QVBoxLayout(self)
         vl.setContentsMargins(6, 4, 6, 3)
         vl.setSpacing(3)
@@ -314,25 +316,45 @@ class DiskManTelemetryChip(QFrame):
         self._icon.setFixedSize(14, 14)
         self._icon.setAlignment(Qt.AlignCenter)
         self._text = QLabel(label_text)
-        self._text.setStyleSheet("font-size: 11px; font-weight: 600; color: #334155; border: none; background: transparent;")
         top.addWidget(self._icon)
         top.addWidget(self._text, 1)
         vl.addLayout(top)
 
-        track = QFrame()
-        track.setFixedHeight(3)
-        track.setStyleSheet("background: #e2e8f0; border-radius: 1px; border: none;")
-        tl = QHBoxLayout(track)
+        self._track = QFrame()
+        self._track.setFixedHeight(3)
+        tl = QHBoxLayout(self._track)
         tl.setContentsMargins(0, 0, 0, 0)
         self._bar = QFrame()
         self._bar.setFixedHeight(3)
         tl.addWidget(self._bar, max(1, int(fill_ratio * 100)))
         tl.addStretch(max(0, 100 - max(1, int(fill_ratio * 100))))
-        vl.addWidget(track)
+        vl.addWidget(self._track)
 
+        self._last_icon_type = icon_type
+        self._last_accent = accent
+        self.apply_theme()
         self.set_state(icon_type, label_text, accent)
 
+    def apply_theme(self, theme_setting: str = None):
+        if theme_setting is None:
+            theme_setting = SettingsService().get("theme", "Light (Default)")
+        t = get_theme_tokens(theme_setting)
+        self.setStyleSheet(f"""
+            DiskManTelemetryChip {{
+                background: {t['subtle_bg']}; border: 1px solid {t['border']}; border-radius: 4px;
+            }}
+            DiskManTelemetryChip:hover {{
+                background: {t['hover_bg']}; border-color: {t['border_strong']};
+            }}
+        """)
+        self._text.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;"
+        )
+        self._track.setStyleSheet(f"background: {t['progress_track']}; border-radius: 1px; border: none;")
+
     def set_state(self, icon_type: str, label_text: str, accent: str):
+        self._last_icon_type = icon_type
+        self._last_accent = accent
         self._text.setText(label_text)
         self._icon.setPixmap(load_svg_icon(icon_type, accent, 13).pixmap(13, 13))
         self._icon.setStyleSheet("border: none; background: transparent;")
@@ -351,7 +373,7 @@ class DiskManPartitionBlock(QWidget):
 
     clicked = pyqtSignal(str, str, dict)
 
-    def __init__(self, part: dict, parent=None):
+    def __init__(self, part: dict, low_space_warning_enabled: bool = True, dark_mode: bool = False, parent=None):
         super().__init__(parent)
         self.part = part
         self.label = part.get("device") or part.get("label") or "Partition"
@@ -361,11 +383,22 @@ class DiskManPartitionBlock(QWidget):
         self.pct = (self.used_bytes / self.total_bytes * 100.0) if self.total_bytes > 0 else 0.0
         self.is_unallocated = self.part_type == "Unallocated"
         has_volume = bool(part.get("mount_point")) or (":" in self.label and not self.label.startswith("*:"))
-        self.is_critical = (not self.is_unallocated) and has_volume and self.pct >= 85.0 and self.total_bytes >= 2 * (1024 ** 3)
+        self.is_critical = (
+            bool(low_space_warning_enabled)
+            and (not self.is_unallocated)
+            and has_volume
+            and self.pct >= 85.0
+            and self.total_bytes >= 2 * (1024 ** 3)
+        )
+        self.dark_mode = bool(dark_mode)
         self.selected = False
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumWidth(64)
         self.setFixedHeight(84)
+
+    def set_dark_mode(self, dark_mode: bool):
+        self.dark_mode = bool(dark_mode)
+        self.update()
 
     def set_selected(self, selected: bool):
         self.selected = selected
@@ -384,34 +417,31 @@ class DiskManPartitionBlock(QWidget):
         w = self.width()
         h = self.height()
 
-        # Selection box wrapping the ENTIRE tile (bar + caption), across the full tile
         if self.selected:
-            painter.setPen(QPen(QColor("#2d7fea"), 1.5))
-            painter.setBrush(QBrush(QColor("#f9fbff")))
+            painter.setPen(QPen(QColor("#3b82f6" if self.dark_mode else "#2d7fea"), 1.5))
+            painter.setBrush(QBrush(QColor("#172554" if self.dark_mode else "#f9fbff")))
             painter.drawRoundedRect(QRectF(1.0, 1.0, max(8.0, w - 2.0), h - 2.0), 5.0, 5.0)
 
         pad = 6
         bar_rect = QRect(pad, pad, max(12, w - 2 * pad), 26)
 
         if self.is_unallocated:
-            track_color = QColor("#f1f5f9")
-            fill_color = QColor("#cbd5e1")
+            track_color = QColor("#263346" if self.dark_mode else "#f1f5f9")
+            fill_color = QColor("#475569" if self.dark_mode else "#cbd5e1")
         elif self.is_critical:
-            track_color = QColor("#f7d8d8")
+            track_color = QColor("#4c1d1d" if self.dark_mode else "#f7d8d8")
             fill_color = QColor("#e06c6c")
         elif self.part_type == "Logical":
-            track_color = QColor("#e2f3ef")
+            track_color = QColor("#163d35" if self.dark_mode else "#e2f3ef")
             fill_color = QColor("#45b39d")
         else:
-            track_color = QColor("#e8edf5")
+            track_color = QColor("#1e3454" if self.dark_mode else "#e8edf5")
             fill_color = QColor("#6ba2f7")
 
-        # Draw track
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(track_color))
         painter.drawRoundedRect(bar_rect, 3, 3)
 
-        # Draw used fill
         if not self.is_unallocated and self.total_bytes > 0:
             ratio = max(0.06, min(1.0, self.used_bytes / self.total_bytes)) if self.used_bytes > 0 else 0.0
             fill_w = int(bar_rect.width() * ratio)
@@ -421,12 +451,11 @@ class DiskManPartitionBlock(QWidget):
                     QRect(bar_rect.x(), bar_rect.y(), fill_w, bar_rect.height()), 3, 3
                 )
         elif self.is_unallocated:
-            pen = QPen(QColor("#cbd5e1"), 1, Qt.DashLine)
+            pen = QPen(QColor("#475569" if self.dark_mode else "#cbd5e1"), 1, Qt.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(bar_rect, 3, 3)
 
-        # Line 1: e.g. "C: (NTFS)" or "Unallocated"
         fs = self.part.get("file_system", "")
         if self.is_unallocated:
             line1 = "Unallocated"
@@ -438,21 +467,21 @@ class DiskManPartitionBlock(QWidget):
         font1 = QFont("Arial", 9, QFont.Bold)
         painter.setFont(font1)
         if self.selected and not self.is_unallocated:
-            line1_color = QColor("#2563eb")
+            line1_color = QColor("#60a5fa" if self.dark_mode else "#2563eb")
         elif self.is_unallocated:
-            line1_color = QColor("#64748b")
+            line1_color = QColor("#94a3b8" if self.dark_mode else "#64748b")
         else:
-            line1_color = QColor("#1e293b")
+            line1_color = QColor("#f1f5f9" if self.dark_mode else "#1e293b")
         painter.setPen(QPen(line1_color))
         fm1 = painter.fontMetrics()
         elided1 = fm1.elidedText(line1, Qt.ElideRight, w - 2 * pad)
         painter.drawText(QRect(pad, 36, w - 2 * pad, 18), Qt.AlignLeft | Qt.AlignVCenter, elided1)
 
-        # Line 2: Capacity + optional critical '!' badge
         cap_text = format_capacity(self.total_bytes)
         font2 = QFont("Arial", 8)
         painter.setFont(font2)
-        painter.setPen(QPen(QColor("#dc2626" if self.is_critical else "#64748b")))
+        secondary = "#94a3b8" if self.dark_mode else "#64748b"
+        painter.setPen(QPen(QColor("#f87171" if (self.is_critical and self.dark_mode) else ("#dc2626" if self.is_critical else secondary))))
         fm2 = painter.fontMetrics()
         max_cap_w = w - 2 * pad - (18 if self.is_critical else 0)
         elided2 = fm2.elidedText(cap_text, Qt.ElideRight, max(20, max_cap_w))
@@ -472,18 +501,21 @@ class DiskManPartitionBlock(QWidget):
 
 
 class DiskManDiskCard(QFrame):
-    """DiskMan physical disk card with proportional partition bar and click selection."""
+    """DiskMan physical/virtual disk card with proportional partition bar, Detach action, and click selection."""
 
     diskSelected = pyqtSignal(str)
     partitionSelected = pyqtSignal(str, str, str, dict)
+    detachRequested = pyqtSignal(str)
 
-    def __init__(self, disk_info, disk_index: int = 0, parent=None):
+    def __init__(self, disk_info, disk_index: int = 0, partitions=None, parent=None):
         super().__init__(parent)
         self.disk_info = disk_info
         self.disk_index = disk_index
+        self._display_partitions = list(partitions) if partitions is not None else list(disk_info.partitions or [])
         self.is_disk_selected = False
         self.selected_part_label = None
         self.part_blocks = {}
+        self._theme_tokens = get_theme_tokens(SettingsService().get("theme", "Light (Default)"))
         self.setCursor(Qt.PointingHandCursor)
         self._setup_ui()
         self._update_card_style()
@@ -493,16 +525,16 @@ class DiskManDiskCard(QFrame):
         layout.setContentsMargins(16, 12, 16, 10)
         layout.setSpacing(6)
 
-        # Header row: [Drive Icon + OS] Disk N (Model) [!] ...... Size Basic, GPT
+        t = self._theme_tokens
         hdr = QHBoxLayout()
         hdr.setSpacing(7)
 
-        icon_lbl = QLabel()
-        icon_lbl.setFixedSize(22, 22)
-        icon = load_svg_icon("disk_drive", "#334155", 19)
+        self._icon_lbl = QLabel()
+        self._icon_lbl.setFixedSize(22, 22)
+        icon = load_svg_icon("disk_drive", t["text_secondary"], 19)
         if not icon.isNull():
-            icon_lbl.setPixmap(icon.pixmap(19, 19))
-        hdr.addWidget(icon_lbl)
+            self._icon_lbl.setPixmap(icon.pixmap(19, 19))
+        hdr.addWidget(self._icon_lbl)
 
         has_system = any(p.get("system") for p in self.disk_info.partitions)
         if has_system:
@@ -510,52 +542,71 @@ class DiskManDiskCard(QFrame):
             sys_lbl.setFixedSize(22, 16)
             sys_lbl.setAlignment(Qt.AlignCenter)
             sys_lbl.setStyleSheet(
-                "background: #e7f1fd; color: #2563eb; border-radius: 3px; "
+                f"background: {t['accent_soft']}; color: {t['accent']}; border-radius: 3px; "
                 "font-size: 9px; font-weight: bold;"
             )
             hdr.addWidget(sys_lbl)
 
         self.title_lbl = QLabel(f"Disk {self.disk_index}")
-        self.title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b;")
         hdr.addWidget(self.title_lbl)
 
         model_txt = self.disk_info.model or self.disk_info.name
         self.model_lbl = QLabel(f"({model_txt})")
-        self.model_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
         hdr.addWidget(self.model_lbl)
 
-        has_caution = getattr(self.disk_info, "health_status", "Good") != "Good" or any(
+        settings = SettingsService()
+        low_space_enabled = bool(settings.get("low_space_warning", True))
+        health_status = getattr(self.disk_info, "health_status", "Unavailable")
+        temp = getattr(self.disk_info, "temperature_c", None)
+        has_low_space = low_space_enabled and any(
             (p.get("percent", 0) >= 85 and p.get("total", 0) >= 2 * 1024 ** 3 and not p.get("device", "").startswith("*:"))
             for p in self.disk_info.partitions
         )
+        has_caution = health_status in ("Caution", "Warning", "Bad", "Critical") or has_low_space
         if has_caution:
             warn_lbl = QLabel("!")
             warn_lbl.setFixedSize(16, 15)
             warn_lbl.setAlignment(Qt.AlignCenter)
-            warn_lbl.setToolTip(f"Disk Health: {getattr(self.disk_info, 'health_status', 'Caution')} ({getattr(self.disk_info, 'temperature_c', 41)}°C)")
+            temp_txt = f"{temp}°C" if temp is not None else "Temperature Unavailable"
+            warn_lbl.setToolTip(f"Disk Health: {health_status} ({temp_txt})")
             warn_lbl.setStyleSheet(
                 "background: #f59e0b; color: #ffffff; border-radius: 3px; font-size: 10px; font-weight: bold;"
             )
             hdr.addWidget(warn_lbl)
 
+        is_virtual = bool(getattr(self.disk_info, "is_virtual", False)) or getattr(self.disk_info, "disk_type", "") == "Virtual VHDX"
+        if is_virtual:
+            self.detach_btn = QPushButton("Detach")
+            self.detach_btn.setFixedHeight(20)
+            self.detach_btn.setCursor(Qt.PointingHandCursor)
+            self.detach_btn.setToolTip("Detach this virtual disk image")
+            self.detach_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: transparent; color: #dc2626; border: 1px solid #fca5a5;
+                    border-radius: 4px; font-size: 10px; font-weight: 600; padding: 0 8px;
+                }}
+                QPushButton:hover {{ background: #fef2f2; }}
+            """)
+            self.detach_btn.clicked.connect(lambda _=False: self.detachRequested.emit(self.disk_info.device))
+            hdr.addWidget(self.detach_btn)
+
         hdr.addStretch()
 
         layout_type = getattr(self.disk_info, "layout_type", "Basic")
         pt_table = getattr(self.disk_info, "partition_table", "GPT")
-        meta_lbl = QLabel(f"{self.disk_info.size_gb:.2f} GB  {layout_type}, {pt_table}")
-        meta_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
-        hdr.addWidget(meta_lbl)
+        self.meta_lbl = QLabel(f"{self.disk_info.size_gb:.2f} GB  {layout_type}, {pt_table}")
+        hdr.addWidget(self.meta_lbl)
 
         layout.addLayout(hdr)
 
-        # Proportional partition blocks row
         bar_row = QHBoxLayout()
         bar_row.setContentsMargins(18, 0, 0, 0)
         bar_row.setSpacing(6)
 
-        total_bytes = sum(max(1, int(p.get("total", 0) or 0)) for p in self.disk_info.partitions)
-        for part in self.disk_info.partitions:
-            block = DiskManPartitionBlock(part)
+        total_bytes = sum(max(1, int(p.get("total", 0) or 0)) for p in self._display_partitions)
+        is_dark = t["mode"] == "dark"
+        for part in self._display_partitions:
+            block = DiskManPartitionBlock(part, low_space_warning_enabled=low_space_enabled, dark_mode=is_dark)
             block.clicked.connect(self._on_block_clicked)
             part_bytes = max(1, int(part.get("total", 0) or 0))
             raw_pct = (part_bytes / total_bytes) * 100.0 if total_bytes > 0 else 10.0
@@ -565,12 +616,11 @@ class DiskManDiskCard(QFrame):
 
         layout.addLayout(bar_row)
 
-        # Inline real-time operation progress bar (visible during disk/partition actions)
         self.op_progress_frame = QFrame()
-        self.op_progress_frame.setStyleSheet("""
-            QFrame {
-                background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 5px;
-            }
+        self.op_progress_frame.setStyleSheet(f"""
+            QFrame {{
+                background: {t['accent_soft']}; border: 1px solid {t['accent_border']}; border-radius: 5px;
+            }}
         """)
         opf_l = QVBoxLayout(self.op_progress_frame)
         opf_l.setContentsMargins(10, 6, 10, 6)
@@ -579,11 +629,11 @@ class DiskManDiskCard(QFrame):
         opf_hdr = QHBoxLayout()
         opf_hdr.setSpacing(8)
         self.op_progress_label = QLabel("Executing operation...")
-        self.op_progress_label.setStyleSheet("font-size: 11px; font-weight: 600; color: #1e40af; border: none; background: transparent;")
+        self.op_progress_label.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {t['accent']}; border: none; background: transparent;")
         self.op_pct_label = QLabel("0%")
         self.op_pct_label.setMinimumWidth(42)
         self.op_pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.op_pct_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #2d7fea; border: none; background: transparent;")
+        self.op_pct_label.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {t['accent']}; border: none; background: transparent;")
         opf_hdr.addWidget(self.op_progress_label, 1)
         opf_hdr.addWidget(self.op_pct_label)
         opf_l.addLayout(opf_hdr)
@@ -593,13 +643,20 @@ class DiskManDiskCard(QFrame):
         self.op_progress_bar.setValue(0)
         self.op_progress_bar.setFixedHeight(7)
         self.op_progress_bar.setTextVisible(False)
-        self.op_progress_bar.setStyleSheet("""
-            QProgressBar { background: #dbeafe; border-radius: 3px; border: none; }
-            QProgressBar::chunk { background: #2d7fea; border-radius: 3px; }
+        self.op_progress_bar.setStyleSheet(f"""
+            QProgressBar {{ background: {t['progress_track']}; border-radius: 3px; border: none; }}
+            QProgressBar::chunk {{ background: {t['accent']}; border-radius: 3px; }}
         """)
         opf_l.addWidget(self.op_progress_bar)
         self.op_progress_frame.setVisible(False)
         layout.addWidget(self.op_progress_frame)
+
+    def apply_theme(self, theme_setting: str):
+        self._theme_tokens = get_theme_tokens(theme_setting)
+        is_dark = self._theme_tokens["mode"] == "dark"
+        for block in self.part_blocks.values():
+            block.set_dark_mode(is_dark)
+        self._update_card_style()
 
     def set_active_progress(self, text: str, pct: int, active: bool):
         self.op_progress_frame.setVisible(bool(active))
@@ -627,29 +684,32 @@ class DiskManDiskCard(QFrame):
         self._update_card_style()
 
     def _update_card_style(self):
+        t = self._theme_tokens
         if self.is_disk_selected:
-            self.setStyleSheet("""
-                DiskManDiskCard {
-                    background-color: #ffffff;
-                    border: 2px solid #2d7fea;
+            self.setStyleSheet(f"""
+                DiskManDiskCard {{
+                    background-color: {t['card_bg']};
+                    border: 2px solid {t['accent']};
                     border-radius: 6px;
-                }
+                }}
             """)
-            self.title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #2563eb;")
-            self.model_lbl.setStyleSheet("font-size: 12px; color: #4b84d8;")
+            self.title_lbl.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {t['accent']};")
+            self.model_lbl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']};")
         else:
-            self.setStyleSheet("""
-                DiskManDiskCard {
-                    background-color: #ffffff;
-                    border: 1px solid #e2e8f0;
+            self.setStyleSheet(f"""
+                DiskManDiskCard {{
+                    background-color: {t['card_bg']};
+                    border: 1px solid {t['border']};
                     border-radius: 6px;
-                }
-                DiskManDiskCard:hover {
-                    border: 1px solid #93c5fd;
-                }
+                }}
+                DiskManDiskCard:hover {{
+                    border: 1px solid {t['accent_border']};
+                }}
             """)
-            self.title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b;")
-            self.model_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
+            self.title_lbl.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {t['text_primary']};")
+            self.model_lbl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']};")
+        if hasattr(self, "meta_lbl"):
+            self.meta_lbl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']};")
 
 
 class DiscoveryPage(QWidget):
@@ -663,14 +723,14 @@ class DiscoveryPage(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(16)
 
         hdr = QHBoxLayout()
         title = QLabel("Discovery")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         hdr.addWidget(title)
         hdr.addStretch()
         refresh_btn = QPushButton("  Refresh Scan")
@@ -688,22 +748,17 @@ class DiscoveryPage(QWidget):
         hdr.addWidget(refresh_btn)
         root.addLayout(hdr)
 
-        # KPI Cards
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(12)
         self._kpi_labels = {}
         for key, label, val, accent in [
-            ("disks", "Detected Disks", "2 Drives", "#2d7fea"),
+            ("disks", "Detected Disks", "0 Drives", "#2d7fea"),
             ("capacity", "Total Capacity", "0 GB", "#3b82f6"),
             ("unallocated", "Unallocated Space", "0 GB", "#64748b"),
-            ("alerts", "Storage Alerts", "1 Warning", "#dc2626"),
+            ("alerts", "Storage Alerts", "All Healthy", "#16a34a"),
         ]:
             card = QFrame()
-            card.setStyleSheet("""
-                QFrame {
-                    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;
-                }
-            """)
+            card.setObjectName("dialogCard")
             cl = QVBoxLayout(card)
             cl.setContentsMargins(14, 12, 14, 12)
             cl.setSpacing(4)
@@ -717,18 +772,16 @@ class DiscoveryPage(QWidget):
             kpi_row.addWidget(card, 1)
         root.addLayout(kpi_row)
 
-        # Recommendations / Alerts section
         rec_hdr = QLabel("System Health & Optimization Recommendations")
-        rec_hdr.setStyleSheet("font-size: 14px; font-weight: bold; color: #1e293b; margin-top: 4px;")
+        rec_hdr.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 4px;")
         root.addWidget(rec_hdr)
 
         self.rec_container = QVBoxLayout()
         self.rec_container.setSpacing(8)
         root.addLayout(self.rec_container)
 
-        # Quick Navigation Grid
         quick_hdr = QLabel("Quick Launch Wizards")
-        quick_hdr.setStyleSheet("font-size: 14px; font-weight: bold; color: #1e293b; margin-top: 6px;")
+        quick_hdr.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 6px;")
         root.addWidget(quick_hdr)
 
         grid = QHBoxLayout()
@@ -740,12 +793,7 @@ class DiscoveryPage(QWidget):
             ("Partition Recovery", "Scan for deleted or lost partitions and restore data safely.", "recovery", "#ea580c"),
         ]:
             card = QFrame()
-            card.setStyleSheet("""
-                QFrame {
-                    background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px;
-                }
-                QFrame:hover { border: 1px solid #93c5fd; background: #fafcff; }
-            """)
+            card.setObjectName("dialogCard")
             vl = QVBoxLayout(card)
             vl.setContentsMargins(14, 14, 14, 14)
             vl.setSpacing(8)
@@ -757,7 +805,7 @@ class DiscoveryPage(QWidget):
             ic.setStyleSheet(f"background: {hex_to_rgba(color, 0.12)}; border-radius: 6px; border: none;")
             top.addWidget(ic)
             tl = QLabel(page_name)
-            tl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+            tl.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
             top.addWidget(tl, 1)
             vl.addLayout(top)
             dl = QLabel(desc)
@@ -789,9 +837,11 @@ class DiscoveryPage(QWidget):
         unalloc_bytes = sum(
             p.get("total", 0) for d in disks for p in d.partitions if p.get("type") == "Unallocated"
         )
+        low_space_enabled = bool(SettingsService().get("low_space_warning", True))
         critical_parts = [
             (d, p) for d in disks for p in d.partitions
-            if p.get("type") != "Unallocated"
+            if low_space_enabled
+            and p.get("type") != "Unallocated"
             and (bool(p.get("mount_point")) or (":" in p.get("device", "") and not p.get("device", "").startswith("*:")))
             and p.get("total", 0) >= 2 * (1024 ** 3)
             and (p.get("used", 0) / max(1, p.get("total", 1))) >= 0.85
@@ -843,11 +893,7 @@ class DiscoveryPage(QWidget):
 
         for title_txt, sub_txt, btn_txt, target_page, color, icon_name in recommendations:
             row = QFrame()
-            row.setStyleSheet("""
-                QFrame {
-                    background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px;
-                }
-            """)
+            row.setObjectName("dialogCard")
             rl = QHBoxLayout(row)
             rl.setContentsMargins(14, 10, 14, 10)
             rl.setSpacing(12)
@@ -860,7 +906,7 @@ class DiscoveryPage(QWidget):
             txt = QVBoxLayout()
             txt.setSpacing(2)
             t = QLabel(title_txt)
-            t.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+            t.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
             s = QLabel(sub_txt)
             s.setStyleSheet("font-size: 11px; color: #64748b; border: none;")
             txt.addWidget(t)
@@ -921,13 +967,13 @@ class DiskClonePage(QWidget):
         self.refresh_disks()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         title = QLabel("Disk Clone")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(title)
 
         sub = QLabel("Clone an entire physical disk, migrate OS to SSD, or duplicate a partition safely.")
@@ -970,7 +1016,7 @@ class DiskClonePage(QWidget):
 
         # Options card + inline real-time progress bar
         opts = QFrame()
-        opts.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }")
+        opts.setObjectName("dialogCard")
         opts_outer = QVBoxLayout(opts)
         opts_outer.setContentsMargins(16, 12, 16, 12)
         opts_outer.setSpacing(10)
@@ -983,7 +1029,7 @@ class DiskClonePage(QWidget):
         self.chk_verify.setChecked(True)
         self.chk_sector = QCheckBox("Sector-by-sector clone")
         for chk in (self.chk_ssd, self.chk_verify, self.chk_sector):
-            chk.setStyleSheet("font-size: 12px; color: #334155;")
+            chk.setStyleSheet("font-size: 12px;")
             ol.addWidget(chk)
         ol.addStretch()
 
@@ -993,10 +1039,10 @@ class DiskClonePage(QWidget):
         self.queue_btn.setCursor(Qt.PointingHandCursor)
         self.queue_btn.setStyleSheet("""
             QPushButton {
-                background: #ffffff; color: #2d7fea; border: 1px solid #2d7fea;
+                background: transparent; color: #2d7fea; border: 1px solid #2d7fea;
                 border-radius: 5px; font-size: 12px; font-weight: bold; padding: 0 14px;
             }
-            QPushButton:hover { background: #eff6ff; }
+            QPushButton:hover { background: rgba(45, 127, 234, 0.12); }
         """)
         self.queue_btn.clicked.connect(self._on_queue_clone)
         ol.addWidget(self.queue_btn)
@@ -1017,7 +1063,6 @@ class DiskClonePage(QWidget):
         ol.addWidget(self.clone_now_btn)
         opts_outer.addLayout(ol)
 
-        # Live clone progress bar strip
         self.clone_prog_row = QFrame()
         self.clone_prog_row.setStyleSheet("border: none; background: transparent;")
         cpl = QVBoxLayout(self.clone_prog_row)
@@ -1025,7 +1070,7 @@ class DiskClonePage(QWidget):
         cpl.setSpacing(4)
         cp_top = QHBoxLayout()
         self.clone_progress_label = QLabel("Ready to clone")
-        self.clone_progress_label.setStyleSheet("font-size: 11px; color: #334155; font-weight: 600; border: none;")
+        self.clone_progress_label.setStyleSheet("font-size: 11px; font-weight: 600; border: none;")
         self.clone_pct_label = QLabel("0%")
         self.clone_pct_label.setMinimumWidth(48)
         self.clone_pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1038,10 +1083,6 @@ class DiskClonePage(QWidget):
         self.clone_progress_bar.setValue(0)
         self.clone_progress_bar.setFixedHeight(8)
         self.clone_progress_bar.setTextVisible(False)
-        self.clone_progress_bar.setStyleSheet("""
-            QProgressBar { background: #e2e8f0; border-radius: 4px; border: none; }
-            QProgressBar::chunk { background: #2d7fea; border-radius: 4px; }
-        """)
         cpl.addWidget(self.clone_progress_bar)
         self.clone_prog_row.setVisible(False)
         opts_outer.addWidget(self.clone_prog_row)
@@ -1050,23 +1091,17 @@ class DiskClonePage(QWidget):
 
     def _build_disk_selector_panel(self, heading: str):
         frame = QFrame()
-        frame.setStyleSheet("QFrame { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; }")
+        frame.setObjectName("dialogCard")
         vl = QVBoxLayout(frame)
         vl.setContentsMargins(14, 14, 14, 14)
         vl.setSpacing(10)
 
         lbl = QLabel(heading)
-        lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #1e293b; border: none;")
+        lbl.setStyleSheet("font-size: 13px; font-weight: bold; border: none;")
         vl.addWidget(lbl)
 
         combo = QComboBox()
         combo.setFixedHeight(34)
-        combo.setStyleSheet("""
-            QComboBox {
-                border: 1px solid #cbd5e1; border-radius: 5px;
-                padding: 0 10px; font-size: 12px; background: #f8fafc; color: #1e293b;
-            }
-        """)
         vl.addWidget(combo)
 
         preview_container = QVBoxLayout()
@@ -1074,6 +1109,10 @@ class DiskClonePage(QWidget):
         vl.addLayout(preview_container)
         vl.addStretch()
         return frame, combo, preview_container
+
+    def apply_theme(self, theme_setting: str):
+        self._update_mode_styles()
+        self._refresh_previews()
 
     def _select_mode(self, mode_name: str):
         self._mode = mode_name
@@ -1205,22 +1244,21 @@ class PartitionRecoveryPage(QWidget):
         self.refresh_disks()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         title = QLabel("Partition Recovery")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(title)
 
         sub = QLabel("Scan a disk for deleted, formatted, or lost partitions and restore them.")
         sub.setStyleSheet("font-size: 12px; color: #64748b;")
         root.addWidget(sub)
 
-        # Controls bar
         ctrl = QFrame()
-        ctrl.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }")
+        ctrl.setObjectName("dialogCard")
         cl = QHBoxLayout(ctrl)
         cl.setContentsMargins(14, 10, 14, 10)
         cl.setSpacing(12)
@@ -1229,14 +1267,12 @@ class PartitionRecoveryPage(QWidget):
         self.disk_combo = QComboBox()
         self.disk_combo.setFixedWidth(280)
         self.disk_combo.setFixedHeight(32)
-        self.disk_combo.setStyleSheet("QComboBox { border: 1px solid #cbd5e1; border-radius: 5px; background: white; padding: 0 10px; font-size: 12px; }")
         cl.addWidget(self.disk_combo)
 
         cl.addWidget(QLabel("Scan Mode:"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Quick Scan", "Deep Scan"])
         self.mode_combo.setFixedHeight(32)
-        self.mode_combo.setStyleSheet("QComboBox { border: 1px solid #cbd5e1; border-radius: 5px; background: white; padding: 0 10px; font-size: 12px; }")
         cl.addWidget(self.mode_combo)
 
         cl.addStretch()
@@ -1256,39 +1292,27 @@ class PartitionRecoveryPage(QWidget):
         cl.addWidget(self.scan_btn)
         root.addWidget(ctrl)
 
-        # Selected target disk layout preview
         self.disk_preview_box = QVBoxLayout()
         self.disk_preview_box.setContentsMargins(0, 0, 0, 0)
         root.addLayout(self.disk_preview_box)
         self.disk_combo.currentIndexChanged.connect(self._refresh_disk_preview)
 
-        # Progress bar
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setFixedHeight(10)
         self.progress.setTextVisible(False)
-        self.progress.setStyleSheet("""
-            QProgressBar { background: #f1f5f9; border-radius: 5px; border: none; }
-            QProgressBar::chunk { background: #2d7fea; border-radius: 5px; }
-        """)
         root.addWidget(self.progress)
 
         self.status_lbl = QLabel("Select a disk and click Start Scan to search for lost partitions.")
         self.status_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
         root.addWidget(self.status_lbl)
 
-        # Results table
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Select", "Partition Label", "File System", "Size", "Recoverability"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setStyleSheet("""
-            QTableWidget { border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; background: white; }
-            QHeaderView::section { background: #f8fafc; border: none; padding: 8px; font-weight: bold; color: #475569; font-size: 11px; }
-            QTableWidget::item { padding: 6px; }
-        """)
         root.addWidget(self.table, 1)
 
         footer = QHBoxLayout()
@@ -1426,13 +1450,13 @@ class BootableMediaPage(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setStyleSheet("background-color: #ffffff;")
+        self.setObjectName("pageSurface")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(14)
 
         title = QLabel("Bootable Media")
-        title.setStyleSheet("font-size: 17px; font-weight: bold; color: #1e293b;")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(title)
 
         sub = QLabel("Create a WinPE or Linux rescue USB drive or ISO image to manage disks offline.")
@@ -1454,7 +1478,7 @@ class BootableMediaPage(QWidget):
         root.addLayout(cards)
 
         cfg = QFrame()
-        cfg.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }")
+        cfg.setObjectName("dialogCard")
         vl = QVBoxLayout(cfg)
         vl.setContentsMargins(16, 14, 16, 14)
         vl.setSpacing(10)
@@ -1464,7 +1488,6 @@ class BootableMediaPage(QWidget):
         self.env_combo = QComboBox()
         self.env_combo.addItems(["Linux Rescue (x64)", "WinPE x64 (UEFI + Legacy BIOS)"])
         self.env_combo.setFixedHeight(32)
-        self.env_combo.setStyleSheet("QComboBox { background: white; border: 1px solid #cbd5e1; border-radius: 5px; padding: 0 10px; font-size: 12px; }")
         row1.addWidget(self.env_combo, 1)
         vl.addLayout(row1)
 
@@ -1472,7 +1495,6 @@ class BootableMediaPage(QWidget):
         row2.addWidget(QLabel("Destination Target:"))
         self.target_input = QLineEdit("/tmp/diskman-rescue.iso")
         self.target_input.setFixedHeight(32)
-        self.target_input.setStyleSheet("QLineEdit { background: white; border: 1px solid #cbd5e1; border-radius: 5px; padding: 0 10px; font-size: 12px; }")
         row2.addWidget(self.target_input, 1)
         vl.addLayout(row2)
 
@@ -1481,10 +1503,6 @@ class BootableMediaPage(QWidget):
         self.progress.setValue(0)
         self.progress.setFixedHeight(10)
         self.progress.setTextVisible(False)
-        self.progress.setStyleSheet("""
-            QProgressBar { background: #e2e8f0; border-radius: 5px; border: none; }
-            QProgressBar::chunk { background: #2d7fea; border-radius: 5px; }
-        """)
         vl.addWidget(self.progress)
 
         bottom = QHBoxLayout()
@@ -1510,19 +1528,44 @@ class BootableMediaPage(QWidget):
         root.addWidget(cfg)
         root.addStretch()
 
+    def _detect_removable_target(self, kind: str) -> str:
+        """Detect real removable USB or optical block device on Linux, falling back cleanly."""
+        try:
+            proc = subprocess.run(
+                ["lsblk", "-J", "-d", "-o", "NAME,RM,TYPE,MODEL"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                import json as _json
+                data = _json.loads(proc.stdout)
+                for dev in data.get("blockdevices", []):
+                    dtype = str(dev.get("type", "")).lower()
+                    rm = bool(dev.get("rm"))
+                    name = dev.get("name", "")
+                    if kind == "optical" and dtype == "rom" and name:
+                        return f"/dev/{name}"
+                    if kind == "usb" and rm and dtype == "disk" and name:
+                        return f"/dev/{name}"
+        except Exception:
+            pass
+        return "/tmp/diskman-usb.img" if kind == "usb" else "/tmp/diskman-rescue.iso"
+
     def _select_type(self, mtype: str):
         self._media_type = mtype
         if mtype == "USB Boot Drive":
-            self.target_input.setText("/dev/sdc (SanDisk Ultra 32GB)")
+            self.target_input.setText(self._detect_removable_target("usb"))
         elif mtype == "Export ISO":
             self.target_input.setText("/tmp/diskman-rescue.iso")
         else:
-            self.target_input.setText("/dev/sr0 (Optical Drive)")
+            self.target_input.setText(self._detect_removable_target("optical"))
         self._update_styles()
 
     def _update_styles(self):
         for mtype, card in self._cards.items():
             card.set_selected(mtype == self._media_type)
+
+    def apply_theme(self, theme_setting: str):
+        self._update_styles()
 
     def _start_build(self):
         self.progress.setValue(0)

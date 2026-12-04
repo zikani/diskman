@@ -332,16 +332,18 @@ class ToolkitService:
             "data": {"target_path": target_path, "sha256_prefix": digest, "size_bytes": int(size_kb * 1024)},
         }
 
-    def create_bootable_media(self, usb_id: str, os_type: str = "WinPE", progress_callback=None) -> Dict:
-        """Build a real rescue boot image file + manifest & SHA-256 verification."""
-        _emit_progress(progress_callback, 0.10, f"Preparing {os_type} rescue environment...")
-        time.sleep(0.08)
+    def create_bootable_media(self, usb_id: str, os_type: str = "Linux Rescue", progress_callback=None) -> Dict:
+        """Build a real ECMA-119 ISO9660 + El Torito bootable rescue image (and flash USB if root)."""
+        from ..linux_disk_engine import LinuxDiskEngine
+        import shutil
+        import subprocess
 
+        _emit_progress(progress_callback, 0.08, f"Preparing {os_type} bootable media environment...")
         boot_dir = os.path.join(_data_dir(), "bootable")
         os.makedirs(boot_dir, exist_ok=True)
 
-        # If target is a raw device string like "/dev/sdc (SanDisk...)" store a verifiable ISO in bootable dir
         raw_target = str(usb_id or "").strip()
+        is_block_usb = raw_target.startswith("/dev/") and os.path.exists(raw_target)
         if raw_target.endswith(".iso") and not raw_target.startswith("/dev/"):
             out_path = raw_target
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -349,38 +351,44 @@ class ToolkitService:
             safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in raw_target) or "rescue"
             out_path = os.path.join(boot_dir, f"diskman-{safe_name[:32]}.iso")
 
-        _emit_progress(progress_callback, 0.35, f"Packaging kernel, parted/e2fsprogs & UI bundle ({os_type})...")
-        time.sleep(0.10)
+        def _cb(pct, step):
+            _emit_progress(progress_callback, max(0.1, min(0.85, pct / 100.0)), step)
 
-        payload = {
-            "product": "DiskMan Rescue Media",
-            "environment": os_type,
-            "requested_target": raw_target,
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "boot_mode": "UEFI + Legacy BIOS",
-        }
+        ok, build_msg = LinuxDiskEngine.build_iso9660_image(
+            output_path=out_path,
+            os_type=os_type,
+            label="DISKMAN_BOOT",
+            progress_cb=_cb,
+        )
+        if not ok:
+            return {"success": False, "message": build_msg, "data": {}}
 
-        _emit_progress(progress_callback, 0.70, f"Writing bootable image to {out_path}...")
-        with open(out_path, "wb") as wf:
-            header = f"DISKMAN-RESCUE-ISO-v1\n{json.dumps(payload, indent=2)}\n".encode("utf-8")
-            wf.write(header)
-            # Pad to minimum 2 MiB bootable sector-aligned image
-            remaining = max(0, (2 * 1024 * 1024) - len(header))
-            wf.write(b"\x00" * remaining)
-            wf.flush()
+        if is_block_usb:
+            if not LinuxDiskEngine.is_admin():
+                return {
+                    "success": False,
+                    "elevation_required": True,
+                    "message": f"Built verified ISO9660 image at {out_path}, but writing directly to {raw_target} requires elevated root privileges.",
+                    "data": {"output_path": out_path, "requested_target": raw_target},
+                }
+            dd_bin = shutil.which("dd")
+            if dd_bin:
+                _emit_progress(progress_callback, 0.90, f"Writing ISO9660 image to {raw_target} via dd...")
+                proc = subprocess.run([dd_bin, f"if={out_path}", f"of={raw_target}", "bs=4M", "conv=fsync"], capture_output=True, text=True, timeout=120)
+                if proc.returncode != 0:
+                    return {"success": False, "message": f"USB write failed: {proc.stderr}", "data": {"output_path": out_path}}
 
-        _emit_progress(progress_callback, 0.90, "Verifying ISO image checksum...")
+        _emit_progress(progress_callback, 0.92, "Verifying ISO9660 image SHA-256 checksum...")
         h = hashlib.sha256()
         with open(out_path, "rb") as rf:
             while buf := rf.read(65536):
                 h.update(buf)
         digest = h.hexdigest()[:16]
-        time.sleep(0.06)
 
-        _emit_progress(progress_callback, 1.0, f"Bootable media ready at {out_path}.")
+        _emit_progress(progress_callback, 1.0, f"Bootable ISO9660 media ready at {out_path}.")
         return {
             "success": True,
-            "message": f"Created {os_type} bootable media image at {out_path} (SHA-256: {digest}...).",
+            "message": f"{build_msg} Path: {out_path} (SHA-256: {digest}...)",
             "data": {"output_path": out_path, "requested_target": raw_target, "sha256": digest},
         }
 
@@ -396,8 +404,9 @@ class ToolkitService:
         return {"success": result.success, "message": result.message, "data": result.data or {}}
 
     def migrate_os_to_ssd(self, source_id: str, target_id: str, progress_callback=None) -> Dict:
-        """Migrate OS installation to SSD."""
-        operation = CloneDiskOperation(source_id, target_id, sector_by_sector=False, verify=True)
+        """Migrate OS + EFI/Boot volumes to SSD."""
+        from ..operations.disk_ops.migrate_os import MigrateOSOperation
+        operation = MigrateOSOperation(source_id, target_id, os_only=True)
         _attach_op_progress(operation, progress_callback)
         result = operation.execute()
         if result.success and os.environ.get("DISKMAN_SAFE_MODE") != "1":

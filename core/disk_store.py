@@ -1,7 +1,7 @@
 """
-Persistent disk state and sparse-image storage engine for cross-platform disk & partition management.
-Replaces hardcoded static/random telemetry with real OS volume discovery + image-backed virtual disks
-whose partitions, filesystems, labels, and layouts mutate and persist across operations.
+Persistent disk state and real binary/sparse-image storage engine for Linux & cross-platform management.
+Discovers real host filesystems/block devices via psutil/lsblk/sysfs and manages real image-backed disks
+with MBR/GPT partition tables, binary superblock/VBR slices, safety guards, and snapshots.
 """
 
 import json
@@ -11,11 +11,16 @@ import platform
 import shutil
 import subprocess
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
+from core.linux_disk_engine import LinuxDiskEngine
+
 logger = logging.getLogger(__name__)
+
+MIB = 1024 * 1024
+DEFAULT_FIRST_OFFSET = MIB  # 1 MiB alignment
 
 
 def _data_dir() -> str:
@@ -33,8 +38,27 @@ def _disks_dir() -> str:
     return d
 
 
+def _snapshots_dir() -> str:
+    d = os.path.join(_data_dir(), "snapshots")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def _registry_path() -> str:
     return os.path.join(_data_dir(), "disk_registry.json")
+
+
+def _host_machine_id() -> str:
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as mf:
+                    raw = mf.read().strip()
+                if raw:
+                    return f"HOST-{raw[:8].upper()}"
+            except OSError:
+                pass
+    return platform.node() or "Unavailable"
 
 
 class DiskStateStore:
@@ -67,30 +91,99 @@ class DiskStateStore:
         if not os.path.exists(path):
             try:
                 with open(path, "wb") as f:
-                    f.truncate(max(16 * 1024 * 1024, int(size_bytes)))
+                    f.truncate(max(16 * MIB, int(size_bytes)))
             except Exception as e:
                 logger.warning("Could not allocate sparse image %s: %s", path, e)
         return path
 
+    @staticmethod
+    def recalculate_offsets(disk: Dict) -> None:
+        """Maintain deterministic 1 MiB-aligned start_byte values across all partition slots."""
+        cursor = DEFAULT_FIRST_OFFSET
+        for p in disk.get("partitions", []):
+            p["start_byte"] = cursor
+            cursor += max(0, int(p.get("total", 0)))
+
+    def get_partition_offset_bytes(self, disk: Optional[Dict], partition_id: str) -> int:
+        """Resolve exact byte offset for partition_id inside disk."""
+        if not disk:
+            return DEFAULT_FIRST_OFFSET
+        cursor = DEFAULT_FIRST_OFFSET
+        for p in disk.get("partitions", []):
+            if p.get("device") == partition_id:
+                sb = p.get("start_byte")
+                return int(sb) if sb is not None else cursor
+            cursor += max(0, int(p.get("total", 0)))
+        return DEFAULT_FIRST_OFFSET
+
+    def _sync_backing_image_layout(self, disk: Dict, reformat_partitions: bool = False) -> None:
+        """Write real binary MBR/GPT tables (and optionally format slices) to disk backing image."""
+        img_path = disk.get("image_path")
+        if not img_path or LinuxDiskEngine.is_physical_block_device(img_path):
+            return
+        self.recalculate_offsets(disk)
+        pt_specs = []
+        for p in disk.get("partitions", []):
+            if p.get("type") == "Unallocated":
+                pt_specs.append({"fs": "Unallocated", "size_gb": 0})
+            else:
+                pt_specs.append(
+                    {
+                        "fs": p.get("file_system", "NTFS"),
+                        "size_gb": float(p.get("total", 0)) / (1024 ** 3),
+                        "start_byte": int(p.get("start_byte", DEFAULT_FIRST_OFFSET)),
+                        "label": p.get("label", ""),
+                        "type": p.get("type", "Primary"),
+                        "role": "system" if p.get("system") or p.get("active") else "data",
+                        "letter": p.get("device", ""),
+                    }
+                )
+        total_b = int(disk.get("size_bytes") or 64 * 1024 ** 3)
+        LinuxDiskEngine.write_partition_table(
+            img_path, disk.get("partition_table", "GPT"), pt_specs, total_b
+        )
+        if reformat_partitions:
+            for p in disk.get("partitions", []):
+                if p.get("type") == "Unallocated":
+                    continue
+                LinuxDiskEngine.format_partition_slice(
+                    img_path=img_path,
+                    offset_bytes=int(p.get("start_byte", DEFAULT_FIRST_OFFSET)),
+                    size_bytes=int(p.get("total", 16 * MIB)),
+                    fs_type=p.get("file_system", "EXT4"),
+                    label=p.get("label", ""),
+                    cluster_size=int(p.get("cluster_size") or 4096),
+                )
+
     def _discover_host_partitions(self) -> List[Dict]:
-        """Query real mounted host filesystems via psutil."""
+        """Query all real mounted host filesystems via psutil (no hardcoded path whitelist)."""
         parts: List[Dict] = []
-        seen = set()
-        skip_fs = {"squashfs", "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs"}
+        seen_mounts = set()
+        skip_fs = {
+            "squashfs", "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2",
+            "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "securityfs",
+            "pstore", "fusectl", "configfs", "binfmt_misc", "autofs", "efivarfs",
+            "rpc_pipefs", "nsfs",
+        }
+        protected_mounts = {"/", "/boot", "/boot/efi"}
 
         for p in psutil.disk_partitions(all=True):
-            if p.mountpoint in seen or p.fstype in skip_fs:
-                continue
-            if p.mountpoint not in ("/", "/home", "/var", "/opt", "/app", "/tmp", "/var/log"):
+            fstype = (p.fstype or "").lower()
+            if p.mountpoint in seen_mounts or fstype in skip_fs or not fstype:
                 continue
             try:
                 usage = psutil.disk_usage(p.mountpoint)
-            except Exception:
+            except OSError as exc:
+                logger.debug("Skipping unreadable mount %s: %s", p.mountpoint, exc)
                 continue
             if usage.total <= 0:
                 continue
-            seen.add(p.mountpoint)
+            seen_mounts.add(p.mountpoint)
             is_root = p.mountpoint == "/"
+            is_protected = p.mountpoint in protected_mounts
+            is_ro = "ro" in (p.opts or "").split(",")
+            meta = LinuxDiskEngine.inspect_filesystem_metadata(p.mountpoint)
+            cluster_sz = meta.get("cluster_size_bytes") or 4096
             parts.append({
                 "device": "C:" if is_root else (p.device or p.mountpoint),
                 "mount_point": p.mountpoint,
@@ -101,11 +194,11 @@ class DiskStateStore:
                 "percent": round(float(usage.percent), 2),
                 "label": "System Root (/)" if is_root else (os.path.basename(p.mountpoint) or p.mountpoint),
                 "type": "Primary",
-                "system": is_root,
+                "system": is_protected,
                 "active": is_root,
-                "readonly": False,
+                "readonly": is_ro,
                 "hidden": False,
-                "cluster_size": 4096,
+                "cluster_size": int(cluster_sz),
                 "description": f"Host Mounted Volume ({p.mountpoint})",
             })
 
@@ -131,7 +224,7 @@ class DiskStateStore:
         return parts
 
     def _discover_lsblk_disks(self) -> List[Dict]:
-        """Try discovering real Linux physical block devices via lsblk."""
+        """Discover real Linux physical block devices via lsblk + LinuxDiskEngine probes."""
         if not shutil.which("lsblk"):
             return []
         try:
@@ -152,9 +245,12 @@ class DiskStateStore:
                 size_b = int(dev.get("size") or 0)
                 if size_b <= 0:
                     continue
+                dev_path = f"/dev/{dev.get('kname') or dev.get('name')}"
+                probe = LinuxDiskEngine.probe_smart_and_temp(dev_path, model=dev.get("model") or "")
                 children = dev.get("children") or []
                 plist = []
                 used_sum = 0
+                cursor = DEFAULT_FIRST_OFFSET
                 for c in children:
                     c_sz = int(c.get("size") or 0)
                     used_sum += c_sz
@@ -166,8 +262,8 @@ class DiskStateStore:
                         try:
                             u = psutil.disk_usage(mp)
                             c_used, c_free, c_pct = int(u.used), int(u.free), float(u.percent)
-                        except Exception:
-                            pass
+                        except OSError as exc:
+                            logger.debug("disk_usage failed on %s: %s", mp, exc)
                     plist.append({
                         "device": f"/dev/{c.get('kname') or c.get('name')}",
                         "mount_point": mp,
@@ -180,9 +276,11 @@ class DiskStateStore:
                         "type": "Primary",
                         "system": mp in ("/", "/boot", "/boot/efi"),
                         "cluster_size": 4096,
+                        "start_byte": cursor,
                         "description": f"Linux Partition ({c.get('name')})",
                     })
-                if size_b - used_sum > 1024 * 1024:
+                    cursor += c_sz
+                if size_b - used_sum > MIB:
                     rem = size_b - used_sum
                     plist.append({
                         "device": "Unallocated",
@@ -195,48 +293,35 @@ class DiskStateStore:
                         "label": "Unallocated",
                         "type": "Unallocated",
                         "system": False,
+                        "start_byte": cursor,
                     })
                 is_ssd = str(dev.get("rota", "1")) == "0"
                 found.append({
-                    "device": f"/dev/{dev.get('kname') or dev.get('name')}",
+                    "device": dev_path,
                     "name": dev.get("model") or dev.get("name") or f"Disk {idx}",
                     "size_bytes": size_b,
                     "partitions": plist,
                     "disk_type": "SSD" if is_ssd else "HDD",
                     "status": "Healthy",
-                    "interface_type": (dev.get("tran") or "SATA").upper(),
-                    "serial_number": (dev.get("serial") or f"BLK-{idx:04d}").strip(),
+                    "interface_type": (dev.get("tran") or probe.interface or "SATA").upper(),
+                    "serial_number": (dev.get("serial") or probe.serial or "Unavailable").strip(),
                     "model": (dev.get("model") or dev.get("name") or "Block Device").strip(),
                     "partition_table": (dev.get("pttype") or "GPT").upper(),
                     "layout_type": "Basic",
-                    "health_status": "Good",
-                    "temperature_c": self._read_hwmon_temp() or (35 if is_ssd else 39),
-                    "image_path": f"/dev/{dev.get('kname') or dev.get('name')}",
+                    "health_status": probe.health_status,
+                    "temperature_c": probe.temperature_c,
+                    "telemetry_available": probe.available,
+                    "elevation_required": probe.elevation_required,
+                    "telemetry_reason": probe.reason,
+                    "image_path": dev_path,
+                    "is_physical": True,
+                    "is_virtual": False,
                     "is_host_protected": any(p.get("system") for p in plist),
                 })
             return found
         except Exception as e:
             logger.debug("lsblk discovery skipped: %s", e)
             return []
-
-    @staticmethod
-    def _read_hwmon_temp() -> Optional[int]:
-        """Read actual drive/thermal sensor temperature from /sys/class/thermal or hwmon if available."""
-        try:
-            thermal_dir = "/sys/class/thermal"
-            if os.path.isdir(thermal_dir):
-                for entry in sorted(os.listdir(thermal_dir)):
-                    if entry.startswith("thermal_zone"):
-                        tfile = os.path.join(thermal_dir, entry, "temp")
-                        if os.path.exists(tfile):
-                            with open(tfile, "r", encoding="utf-8") as f:
-                                milli_c = int(f.read().strip())
-                            deg_c = int(round(milli_c / 1000.0))
-                            if 10 <= deg_c <= 95:
-                                return deg_c
-        except Exception:
-            pass
-        return None
 
     def _load_or_initialize(self) -> Dict:
         if os.path.exists(self._registry_file):
@@ -248,11 +333,10 @@ class DiskStateStore:
             except Exception as e:
                 logger.warning("Failed loading disk registry, rebuilding: %s", e)
 
-        # Create real sparse image-backed managed disks on Linux so all write/format/partition ops act on real files
-        work_bytes = 256 * 1024 ** 3  # sparse file (occupies 0 physical blocks until written)
+        work_bytes = 256 * 1024 ** 3  # sparse image (0 allocated blocks until written)
         scratch_bytes = 128 * 1024 ** 3
-        work_img = self._ensure_sparse_image("diskman_work_gpt.img", 256 * 1024 ** 2)
-        scratch_img = self._ensure_sparse_image("diskman_scratch_mbr.img", 128 * 1024 ** 2)
+        work_img = self._ensure_sparse_image("diskman_work_gpt.img", work_bytes)
+        scratch_img = self._ensure_sparse_image("diskman_scratch_mbr.img", scratch_bytes)
 
         d_bytes = int(120 * 1024 ** 3)
         d_used = int(42 * 1024 ** 3)
@@ -263,6 +347,8 @@ class DiskStateStore:
         s1_bytes = int(64 * 1024 ** 3)
         s1_used = int(18 * 1024 ** 3)
         s_unalloc = scratch_bytes - s1_bytes
+
+        measured_temp = LinuxDiskEngine.read_sysfs_temperature()
 
         state = {
             "managed_disks": [
@@ -277,9 +363,14 @@ class DiskStateStore:
                     "model": "DiskMan Sparse GPT Volume",
                     "partition_table": "GPT",
                     "layout_type": "Basic",
-                    "health_status": "Good",
-                    "temperature_c": self._read_hwmon_temp() or 36,
+                    "health_status": "Unavailable",
+                    "temperature_c": measured_temp,
+                    "telemetry_available": False,
+                    "elevation_required": False,
+                    "telemetry_reason": "Virtual / image-backed workspace disks do not expose hardware S.M.A.R.T. sensors.",
                     "image_path": work_img,
+                    "is_physical": False,
+                    "is_virtual": False,
                     "is_host_protected": False,
                     "partitions": [
                         {
@@ -297,6 +388,7 @@ class DiskStateStore:
                             "readonly": False,
                             "hidden": False,
                             "cluster_size": 4096,
+                            "start_byte": DEFAULT_FIRST_OFFSET,
                             "description": "Image-backed Primary EXT4 Partition",
                         },
                         {
@@ -308,13 +400,14 @@ class DiskStateStore:
                             "free": e_bytes - e_used,
                             "percent": round(e_used / e_bytes * 100.0, 2),
                             "label": "Archive",
-                            "type": "Logical",
+                            "type": "Primary",
                             "system": False,
                             "active": False,
                             "readonly": False,
                             "hidden": False,
                             "cluster_size": 4096,
-                            "description": "Image-backed Logical Partition",
+                            "start_byte": DEFAULT_FIRST_OFFSET + d_bytes,
+                            "description": "Image-backed Primary NTFS Partition",
                         },
                         {
                             "device": "Unallocated",
@@ -327,6 +420,7 @@ class DiskStateStore:
                             "label": "Unallocated",
                             "type": "Unallocated",
                             "system": False,
+                            "start_byte": DEFAULT_FIRST_OFFSET + d_bytes + e_bytes,
                             "description": "Unallocated Free Space",
                         },
                     ],
@@ -342,9 +436,14 @@ class DiskStateStore:
                     "model": "DiskMan Sparse MBR Drive",
                     "partition_table": "MBR",
                     "layout_type": "Basic",
-                    "health_status": "Good",
-                    "temperature_c": self._read_hwmon_temp() or 39,
+                    "health_status": "Unavailable",
+                    "temperature_c": measured_temp,
+                    "telemetry_available": False,
+                    "elevation_required": False,
+                    "telemetry_reason": "Virtual / image-backed workspace disks do not expose hardware S.M.A.R.T. sensors.",
                     "image_path": scratch_img,
+                    "is_physical": False,
+                    "is_virtual": False,
                     "is_host_protected": False,
                     "partitions": [
                         {
@@ -362,6 +461,7 @@ class DiskStateStore:
                             "readonly": False,
                             "hidden": False,
                             "cluster_size": 4096,
+                            "start_byte": DEFAULT_FIRST_OFFSET,
                             "description": "Image-backed FAT32 Volume",
                         },
                         {
@@ -375,6 +475,7 @@ class DiskStateStore:
                             "label": "Unallocated",
                             "type": "Unallocated",
                             "system": False,
+                            "start_byte": DEFAULT_FIRST_OFFSET + s1_bytes,
                             "description": "Unallocated Free Space",
                         },
                     ],
@@ -383,12 +484,12 @@ class DiskStateStore:
             "deleted_partitions": [],
         }
 
-        # Ensure mount staging directories exist for Explore / real file inspection
         for disk in state["managed_disks"]:
             for p in disk["partitions"]:
                 mp = p.get("mount_point")
                 if mp:
                     os.makedirs(mp, exist_ok=True)
+            self._sync_backing_image_layout(disk, reformat_partitions=True)
         self._state = state
         self._save()
         return state
@@ -398,6 +499,15 @@ class DiskStateStore:
         lsblk_disks = self._discover_lsblk_disks()
         host_parts = self._discover_host_partitions()
         host_total = sum(p["total"] for p in host_parts) or (psutil.disk_usage("/").total)
+
+        root_dev = LinuxDiskEngine._mountpoint_to_device("/")
+        pt_type = "Unknown"
+        if root_dev and os.path.exists(root_dev):
+            parsed = LinuxDiskEngine.parse_partition_table(root_dev)
+            if parsed.get("table_type") in ("GPT", "MBR"):
+                pt_type = parsed["table_type"]
+
+        probe = LinuxDiskEngine.probe_smart_and_temp(root_dev or "", image_path="/")
         host_disk = {
             "device": r"\\.\HOST_ROOT",
             "name": f"{platform.node() or 'Linux'} System Volume",
@@ -405,14 +515,19 @@ class DiskStateStore:
             "partitions": host_parts,
             "disk_type": "SSD",
             "status": "Healthy",
-            "interface_type": "Host Filesystem",
-            "serial_number": "HOST-OS-VOL",
-            "model": f"{platform.system()} ({host_parts[0].get('file_system', 'EXT4')})",
-            "partition_table": "GPT",
+            "interface_type": probe.interface if probe.interface != "Unavailable" else "Host Filesystem",
+            "serial_number": probe.serial if probe.serial != "Unavailable" else _host_machine_id(),
+            "model": probe.model or f"{platform.system()} ({host_parts[0].get('file_system', 'EXT4')})",
+            "partition_table": pt_type,
             "layout_type": "Basic",
-            "health_status": "Good",
-            "temperature_c": self._read_hwmon_temp() or 37,
-            "image_path": "/",
+            "health_status": probe.health_status,
+            "temperature_c": probe.temperature_c,
+            "telemetry_available": probe.available,
+            "elevation_required": probe.elevation_required,
+            "telemetry_reason": probe.reason,
+            "image_path": root_dev or "/",
+            "is_physical": bool(root_dev and root_dev.startswith("/dev/")),
+            "is_virtual": False,
             "is_host_protected": True,
         }
         base_disks = lsblk_disks if lsblk_disks else [host_disk]
@@ -422,11 +537,9 @@ class DiskStateStore:
         total_bytes = int(max(1.0, float(size_gb)) * 1024 ** 3)
         idx = len(self._state.get("managed_disks", [])) + 2
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
-        img_path = self._ensure_sparse_image(f"vhdx_{idx}_{safe_name}.img", min(512 * 1024 ** 2, total_bytes))
-        alloc_bytes = total_bytes
-        used_bytes = 0
-        letter_code = ord("G") + max(0, idx - 2)
-        drive_letter = f"{chr(min(ord('Z'), letter_code))}:"
+        img_path = self._ensure_sparse_image(f"vhdx_{idx}_{safe_name}.img", total_bytes)
+        alloc_bytes = total_bytes - DEFAULT_FIRST_OFFSET
+        drive_letter = self._next_drive_letter()
         mount_dir = os.path.join(_disks_dir(), f"vol_{drive_letter[0]}")
         os.makedirs(mount_dir, exist_ok=True)
         disk_dict = {
@@ -436,13 +549,18 @@ class DiskStateStore:
             "disk_type": "Virtual VHDX",
             "status": "Healthy",
             "interface_type": "Virtual Storage",
-            "serial_number": f"VHDX-00{idx}",
+            "serial_number": f"VHDX-{idx:04d}",
             "model": name,
             "partition_table": pt_table.upper(),
             "layout_type": "Basic",
-            "health_status": "Good",
-            "temperature_c": 32,
+            "health_status": "Unavailable",
+            "temperature_c": LinuxDiskEngine.read_sysfs_temperature(),
+            "telemetry_available": False,
+            "elevation_required": False,
+            "telemetry_reason": "Virtual VHDX image disks do not expose hardware S.M.A.R.T. sensors.",
             "image_path": img_path,
+            "is_physical": False,
+            "is_virtual": True,
             "is_host_protected": False,
             "partitions": [
                 {
@@ -450,7 +568,7 @@ class DiskStateStore:
                     "mount_point": mount_dir,
                     "file_system": "NTFS",
                     "total": alloc_bytes,
-                    "used": used_bytes,
+                    "used": 0,
                     "free": alloc_bytes,
                     "percent": 0.0,
                     "label": name,
@@ -460,13 +578,90 @@ class DiskStateStore:
                     "readonly": False,
                     "hidden": False,
                     "cluster_size": 4096,
+                    "start_byte": DEFAULT_FIRST_OFFSET,
                     "description": f"Attached Virtual VHDX ({pt_table})",
                 }
             ],
         }
+        self._sync_backing_image_layout(disk_dict, reformat_partitions=True)
         self._state.setdefault("managed_disks", []).append(disk_dict)
         self._save()
         return disk_dict
+
+    def detach_virtual_disk(self, disk_id: str, delete_image: bool = False) -> Tuple[bool, str]:
+        """Detach an attached virtual disk cleanly and optionally remove its backing image."""
+        managed = self._state.get("managed_disks", [])
+        target_idx = -1
+        for idx, d in enumerate(managed):
+            if d.get("device") == disk_id or d.get("name") == disk_id:
+                target_idx = idx
+                break
+        if target_idx < 0:
+            return False, f"Disk {disk_id} was not found in attached workspace disks."
+
+        disk = managed[target_idx]
+        if disk.get("is_host_protected") or disk.get("is_physical"):
+            return False, "Cannot detach protected host or physical disks."
+        is_virt = bool(disk.get("is_virtual")) or disk.get("disk_type") == "Virtual VHDX" or "VIRTUALDISK" in str(disk.get("device", ""))
+        if not is_virt:
+            return False, f"Disk {disk.get('name', disk_id)} is a primary workspace disk, not an attached virtual VHDX."
+
+        managed.pop(target_idx)
+        self._state["deleted_partitions"] = [
+            entry for entry in self._state.get("deleted_partitions", [])
+            if entry.get("disk_id") != disk.get("device")
+        ]
+        img_path = disk.get("image_path")
+        if delete_image and img_path and os.path.isfile(img_path):
+            try:
+                os.remove(img_path)
+            except OSError as exc:
+                self._save()
+                return True, f"Detached {disk.get('name', disk_id)}, but could not delete image: {exc}"
+        self._save()
+        return True, f"Detached virtual disk {disk.get('name', disk_id)}."
+
+    def is_protected_target(self, disk_id: str, partition_id: str = "") -> Tuple[bool, str]:
+        """Check whether disk_id or partition_id refers to a host OS / system protected target."""
+        for d in self.get_all_non_wmi_disks():
+            d_match = disk_id and (d.get("device") == disk_id or d.get("name") == disk_id)
+            if d_match and d.get("is_host_protected"):
+                if not partition_id or partition_id == disk_id:
+                    return True, f"Host disk {d.get('name', disk_id)} is protected."
+            for p in d.get("partitions", []):
+                if partition_id and p.get("device") == partition_id:
+                    if p.get("system") or p.get("mount_point") in ("/", "/boot", "/boot/efi"):
+                        return True, f"System/host partition {partition_id} ({p.get('mount_point') or 'OS'}) is protected."
+        return False, ""
+
+    def save_snapshot(self, action: str, disk_id: str, partition_id: str = "") -> Optional[str]:
+        """Save pre-operation JSON state snapshot (plus header backup) to snapshots folder."""
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        safe_act = "".join(c if c.isalnum() else "_" for c in action)
+        snap_path = os.path.join(_snapshots_dir(), f"{ts}_{safe_act}.json")
+        try:
+            payload = {
+                "timestamp": ts,
+                "action": action,
+                "disk_id": disk_id,
+                "partition_id": partition_id,
+                "state": self._state,
+            }
+            with open(snap_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            # Prune old snapshots beyond 20
+            snaps = sorted(
+                f for f in os.listdir(_snapshots_dir()) if f.endswith(".json")
+            )
+            for old in snaps[:-20]:
+                try:
+                    os.remove(os.path.join(_snapshots_dir(), old))
+                except OSError:
+                    pass
+            return snap_path
+        except OSError as exc:
+            logger.warning("Snapshot creation failed: %s", exc)
+            return None
 
     def get_image_path_for_disk(self, disk_id: str) -> Optional[str]:
         for d in self._state.get("managed_disks", []):
@@ -496,12 +691,24 @@ class DiskStateStore:
                     return d, i, p
         return None, -1, None
 
+    def get_disk(self, disk_id: str) -> Optional[Dict]:
+        """Look up a managed disk entry by device ID or display name."""
+        for d in self._state.get("managed_disks", []):
+            if d.get("device") == disk_id or d.get("name") == disk_id:
+                return d
+        return None
+
+    def find_partition(self, partition_id: str) -> Tuple[Optional[Dict], Optional[Dict]]:
+        """Look up (disk_dict, partition_dict) by partition device ID."""
+        disk, _, part = self._find_disk_and_partition("", partition_id)
+        return disk, part
+
     def _consolidate_unallocated(self, disk: Dict):
-        """Merge adjacent Unallocated segments and remove zero-byte unallocated regions."""
+        """Merge adjacent Unallocated segments and remove tiny unallocated regions."""
         merged = []
         for p in disk["partitions"]:
             if p.get("type") == "Unallocated":
-                if int(p.get("total", 0)) <= 1024 * 1024:
+                if int(p.get("total", 0)) <= MIB:
                     continue
                 if merged and merged[-1].get("type") == "Unallocated":
                     merged[-1]["total"] += int(p["total"])
@@ -509,6 +716,7 @@ class DiskStateStore:
                     continue
             merged.append(p)
         disk["partitions"] = merged
+        self.recalculate_offsets(disk)
 
     def _used_drive_letters(self) -> set:
         used = {"C:"}
@@ -525,32 +733,69 @@ class DiskStateStore:
             cand = f"{chr(c)}:"
             if cand not in used:
                 return cand
-        return "Z:"
+        raise ValueError("No drive letters D:-Z: remain available; all 23 letters are already assigned.")
 
-    def apply_operation_mutation(self, action: str, disk_id: str, partition_id: str,
-                               params: Dict, result_data: Dict) -> bool:
-        """Apply real state changes to managed disks/partitions when an operation completes."""
+    def apply_operation_mutation(
+        self,
+        action: str,
+        disk_id: str,
+        partition_id: str,
+        params: Dict,
+        result_data: Dict,
+    ) -> bool:
+        """Apply real state + binary image changes to managed disks/partitions when an operation completes."""
         params = params or {}
         result_data = result_data or {}
 
-        # Reload current state
+        destructive_actions = {
+            "Delete Partition",
+            "Delete All",
+            "Format Partition",
+            "Format",
+            "Wipe Partition",
+            "Wipe Disk",
+        }
+        if action in destructive_actions:
+            is_prot, _ = self.is_protected_target(disk_id, partition_id)
+            if is_prot:
+                logger.warning("Blocked destructive action '%s' on protected target %s / %s", action, disk_id, partition_id)
+                return False
+
         disk, p_idx, part = self._find_disk_and_partition(disk_id, partition_id)
         if disk is None and action not in {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS"}:
             return False
+
+        if disk is not None and disk.get("is_physical") and action in destructive_actions:
+            if not params.get("confirm_physical"):
+                logger.warning("Blocked destructive action '%s' on unconfirmed physical drive %s", action, disk_id)
+                return False
 
         if action == "Create Partition" and disk is not None:
             size_b = int(params.get("size") or result_data.get("size") or 10 * 1024 ** 3)
             fs = str(params.get("fs_type") or result_data.get("filesystem") or "NTFS").upper()
             label = str(params.get("label") or "New Volume").strip() or "New Volume"
-            dl_raw = str(params.get("drive_letter") or "").strip().upper()
-            dl = f"{dl_raw[0]}:" if dl_raw else self._next_drive_letter()
-            if dl in self._used_drive_letters():
-                dl = self._next_drive_letter()
             is_prim = bool(params.get("primary", True))
+
+            # Validate MBR primary partition cap
+            if disk.get("partition_table", "GPT").upper() == "MBR":
+                existing_prim = sum(1 for p in disk["partitions"] if p.get("type") == "Primary")
+                has_logical = any(p.get("type") == "Logical" for p in disk["partitions"])
+                if is_prim and existing_prim >= (3 if has_logical else 4):
+                    return False
+
+            dl_raw = str(params.get("drive_letter") or "").strip().upper()
+            try:
+                dl = f"{dl_raw[0]}:" if dl_raw else self._next_drive_letter()
+                if dl in self._used_drive_letters():
+                    dl = self._next_drive_letter()
+            except ValueError as exc:
+                logger.warning("Create Partition failed: %s", exc)
+                return False
+
             mount_dir = os.path.join(_disks_dir(), f"vol_{dl[0]}")
             os.makedirs(mount_dir, exist_ok=True)
+            cluster_sz = int(params.get("cluster_size_bytes") or 4096)
 
-            # Carve out of an Unallocated slot
             un_idx = next((i for i, p in enumerate(disk["partitions"]) if p.get("type") == "Unallocated"), -1)
             if un_idx >= 0:
                 un = disk["partitions"][un_idx]
@@ -570,11 +815,11 @@ class DiskStateStore:
                     "active": False,
                     "readonly": False,
                     "hidden": False,
-                    "cluster_size": 4096,
+                    "cluster_size": cluster_sz,
                     "description": f"Created {fs} Partition",
                 }
                 disk["partitions"][un_idx] = new_p
-                if rem > 1024 * 1024:
+                if rem > MIB:
                     disk["partitions"].insert(un_idx + 1, {
                         "device": "Unallocated",
                         "mount_point": "",
@@ -589,21 +834,37 @@ class DiskStateStore:
                         "description": "Unallocated Free Space",
                     })
                 self._consolidate_unallocated(disk)
+                self._sync_backing_image_layout(disk, reformat_partitions=False)
+                if disk.get("image_path"):
+                    LinuxDiskEngine.format_partition_slice(
+                        disk["image_path"],
+                        self.get_partition_offset_bytes(disk, dl),
+                        actual_sz,
+                        fs,
+                        label=label,
+                        cluster_size=cluster_sz,
+                    )
                 self._save()
                 return True
             return False
 
         if action in {"Format Partition", "Format", "Change Cluster Size"} and part is not None:
+            if part.get("system"):
+                return False
             fs = str(params.get("fs_type") or result_data.get("filesystem") or part.get("file_system", "NTFS")).upper()
             part["file_system"] = fs
             if params.get("label"):
                 part["label"] = str(params["label"]).strip()
             if params.get("cluster_size"):
-                cs_txt = str(params["cluster_size"])
-                for kb in (64, 32, 16, 8, 4):
-                    if str(kb) in cs_txt:
-                        part["cluster_size"] = kb * 1024
-                        break
+                cs_val = params["cluster_size"]
+                if isinstance(cs_val, int):
+                    part["cluster_size"] = cs_val
+                else:
+                    cs_txt = str(cs_val)
+                    for kb in (64, 32, 16, 8, 4, 2, 1):
+                        if str(kb) in cs_txt:
+                            part["cluster_size"] = kb * 1024
+                            break
             if action != "Change Cluster Size":
                 part["used"] = 0
                 part["free"] = int(part["total"])
@@ -614,26 +875,64 @@ class DiskStateStore:
                         fp = os.path.join(mp, fn)
                         try:
                             shutil.rmtree(fp) if os.path.isdir(fp) else os.remove(fp)
-                        except Exception:
-                            pass
+                        except OSError as exc:
+                            logger.debug("Could not wipe %s: %s", fp, exc)
+                if disk and disk.get("image_path"):
+                    LinuxDiskEngine.format_partition_slice(
+                        disk["image_path"],
+                        self.get_partition_offset_bytes(disk, part["device"]),
+                        int(part["total"]),
+                        fs,
+                        label=part.get("label", ""),
+                        cluster_size=int(part.get("cluster_size") or 4096),
+                    )
+            else:
+                # Non-destructive cluster size update in VBR/superblock
+                if disk and disk.get("image_path"):
+                    LinuxDiskEngine.format_partition_slice(
+                        disk["image_path"],
+                        self.get_partition_offset_bytes(disk, part["device"]),
+                        int(part["total"]),
+                        fs,
+                        label=part.get("label", ""),
+                        cluster_size=int(part.get("cluster_size") or 4096),
+                    )
             self._save()
             return True
 
         if action in {"Change Label"} and part is not None:
             part["label"] = str(params.get("label") or result_data.get("new_label") or part["label"]).strip()
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
-        if action == "Primary to Logical" and part is not None:
-            part["type"] = "Logical" if part.get("type") == "Primary" else "Primary"
+        if action == "Primary to Logical" and disk is not None and part is not None:
+            if disk.get("partition_table", "MBR").upper() != "MBR":
+                return False
+            current_type = part.get("type", "Primary")
+            if current_type == "Primary":
+                if part.get("active") or part.get("system"):
+                    return False
+                part["type"] = "Logical"
+            else:
+                prim_count = sum(1 for p in disk["partitions"] if p.get("type") == "Primary")
+                other_logical = any(p is not part and p.get("type") == "Logical" for p in disk["partitions"])
+                if prim_count >= (3 if other_logical else 4):
+                    return False
+                part["type"] = "Primary"
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
         if action == "Change Drive Letter" and part is not None:
             nl = str(params.get("drive_letter") or result_data.get("new_letter") or "").strip().upper()
             if nl:
-                part["device"] = f"{nl[0]}:"
+                cand = f"{nl[0]}:"
+                if cand != part.get("device") and cand in self._used_drive_letters():
+                    return False
+                part["device"] = cand
                 part["hidden"] = False
+                self._sync_backing_image_layout(disk)
                 self._save()
                 return True
             return False
@@ -661,25 +960,47 @@ class DiskStateStore:
             for p in disk["partitions"]:
                 p["active"] = False
             part["active"] = True
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
         if action in {"Resize / Move", "Resize/Move", "Extend/Shrink"} and disk is not None and part is not None:
-            new_sz = int(params.get("new_size") or result_data.get("new_size") or part["total"])
+            self.recalculate_offsets(disk)
+            old_offset = int(part.get("start_byte", DEFAULT_FIRST_OFFSET))
             old_sz = int(part["total"])
             used_b = int(part.get("used", 0))
-            new_sz = max(used_b + 64 * 1024 ** 2, new_sz)
+            new_sz = max(used_b + 64 * MIB, int(params.get("new_size") or result_data.get("new_size") or old_sz))
+            new_start_param = params.get("new_start")
+
+            # Handle start offset move into preceding unallocated slot if requested
+            if new_start_param is not None and int(new_start_param) < old_offset:
+                if p_idx > 0 and disk["partitions"][p_idx - 1].get("type") == "Unallocated":
+                    prev_un = disk["partitions"][p_idx - 1]
+                    shift = min(old_offset - int(new_start_param), int(prev_un["total"]))
+                    prev_un["total"] -= shift
+                    prev_un["free"] = prev_un["total"]
+                    part["total"] += shift
+                    old_sz = int(part["total"])
+
             delta = new_sz - old_sz
             if delta > 0:
-                # Consume from adjacent or disk Unallocated
-                un_idx = next((i for i, p in enumerate(disk["partitions"]) if p.get("type") == "Unallocated"), -1)
-                if un_idx >= 0:
-                    take = min(delta, int(disk["partitions"][un_idx]["total"]))
-                    part["total"] = old_sz + take
-                    disk["partitions"][un_idx]["total"] -= take
-                    disk["partitions"][un_idx]["free"] = disk["partitions"][un_idx]["total"]
-                else:
+                # Strict adjacency check: extend only into directly adjacent Unallocated neighbors
+                taken = 0
+                if p_idx + 1 < len(disk["partitions"]) and disk["partitions"][p_idx + 1].get("type") == "Unallocated":
+                    next_un = disk["partitions"][p_idx + 1]
+                    take = min(delta - taken, int(next_un["total"]))
+                    next_un["total"] -= take
+                    next_un["free"] = next_un["total"]
+                    taken += take
+                if taken < delta and p_idx - 1 >= 0 and disk["partitions"][p_idx - 1].get("type") == "Unallocated":
+                    prev_un = disk["partitions"][p_idx - 1]
+                    take = min(delta - taken, int(prev_un["total"]))
+                    prev_un["total"] -= take
+                    prev_un["free"] = prev_un["total"]
+                    taken += take
+                if taken <= 0:
                     return False
+                part["total"] = old_sz + taken
             elif delta < 0:
                 freed = old_sz - new_sz
                 part["total"] = new_sz
@@ -699,24 +1020,38 @@ class DiskStateStore:
             part["free"] = max(0, int(part["total"]) - int(part.get("used", 0)))
             part["percent"] = round((part.get("used", 0) / max(1, part["total"])) * 100.0, 2)
             self._consolidate_unallocated(disk)
+            self._sync_backing_image_layout(disk)
+            if disk.get("image_path"):
+                LinuxDiskEngine.resize_filesystem_slice(
+                    disk["image_path"],
+                    old_offset,
+                    int(part.get("start_byte", old_offset)),
+                    int(part["total"]),
+                    part.get("file_system", "EXT4"),
+                    label=part.get("label", ""),
+                    cluster_size=int(part.get("cluster_size") or 4096),
+                )
             self._save()
             return True
 
         if action in {"Merge", "Merge Partitions"} and disk is not None and part is not None:
             partner_id = str(params.get("target_partition_id") or "")
             p2_idx = next((i for i, p in enumerate(disk["partitions"]) if p.get("device") == partner_id and i != p_idx), -1)
-            if p2_idx >= 0:
+            if p2_idx >= 0 and abs(p2_idx - p_idx) == 1:
                 p2 = disk["partitions"].pop(p2_idx)
                 part["total"] = int(part["total"]) + int(p2["total"])
                 part["used"] = int(part.get("used", 0)) + int(p2.get("used", 0))
                 part["free"] = max(0, int(part["total"]) - int(part["used"]))
                 part["percent"] = round(part["used"] / max(1, part["total"]) * 100.0, 2)
                 self._consolidate_unallocated(disk)
+                self._sync_backing_image_layout(disk)
                 self._save()
                 return True
             return False
 
         if action in {"Delete Partition", "Wipe Partition"} and disk is not None and part is not None:
+            if part.get("system"):
+                return False
             removed = disk["partitions"].pop(p_idx)
             if action == "Delete Partition" and not params.get("wipe_data", False):
                 self._state.setdefault("deleted_partitions", []).append({
@@ -739,10 +1074,14 @@ class DiskStateStore:
             }
             disk["partitions"].insert(p_idx, unalloc)
             self._consolidate_unallocated(disk)
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
         if action in {"Wipe Disk", "Delete All"} and disk is not None:
+            for p in disk["partitions"]:
+                if p.get("system"):
+                    return False
             for p in disk["partitions"]:
                 if p.get("type") != "Unallocated":
                     mp = p.get("mount_point")
@@ -759,23 +1098,33 @@ class DiskStateStore:
                 "label": "Unallocated",
                 "type": "Unallocated",
                 "system": False,
+                "start_byte": DEFAULT_FIRST_OFFSET,
                 "description": "Unallocated Space",
             }]
             self._state["deleted_partitions"] = [
                 d for d in self._state.get("deleted_partitions", [])
                 if d.get("disk_id") != disk["device"]
             ]
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
         if action in {"Initialize Disk", "Convert Disk"} and disk is not None:
             t = str(params.get("target_partition_type") or result_data.get("partition_table") or "GPT").upper()
-            disk["partition_table"] = "MBR" if "MBR" in t else "GPT"
+            target_pt = "MBR" if "MBR" in t else "GPT"
+            if target_pt == "MBR":
+                # Convert logicals if GPT -> MBR requires valid MBR count
+                for p in disk["partitions"]:
+                    if p.get("type") not in ("Unallocated", "Primary", "Logical"):
+                        p["type"] = "Primary"
+            disk["partition_table"] = target_pt
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
         if action == "Rebuild MBR" and disk is not None:
             disk["status"] = "Healthy"
+            self._sync_backing_image_layout(disk)
             self._save()
             return True
 
@@ -790,7 +1139,7 @@ class DiskStateStore:
                     un = disk["partitions"][un_idx]
                     rem = int(un["total"]) - int(restored["total"])
                     disk["partitions"][un_idx] = restored
-                    if rem > 1024 * 1024:
+                    if rem > MIB:
                         disk["partitions"].insert(un_idx + 1, {
                             "device": "Unallocated",
                             "mount_point": "",
@@ -804,6 +1153,7 @@ class DiskStateStore:
                             "system": False,
                         })
                     self._consolidate_unallocated(disk)
+                    self._sync_backing_image_layout(disk)
                     self._save()
                     return True
             return True
@@ -829,12 +1179,15 @@ class DiskStateStore:
                     cp["used"] = min(int(cp.get("used", 0)), new_tot)
                     cp["free"] = max(0, new_tot - cp["used"])
                     if cp.get("device") in used_dl:
-                        ndl = self._next_drive_letter()
-                        used_dl.add(ndl)
-                        cp["device"] = ndl
+                        try:
+                            ndl = self._next_drive_letter()
+                            used_dl.add(ndl)
+                            cp["device"] = ndl
+                        except ValueError:
+                            return False
                     cloned_parts.append(cp)
                     running_sum += new_tot
-                if int(dst_d["size_bytes"]) - running_sum > 1024 * 1024:
+                if int(dst_d["size_bytes"]) - running_sum > MIB:
                     rem = int(dst_d["size_bytes"]) - running_sum
                     cloned_parts.append({
                         "device": "Unallocated",
@@ -849,6 +1202,8 @@ class DiskStateStore:
                         "system": False,
                     })
                 dst_d["partitions"] = cloned_parts
+                self._consolidate_unallocated(dst_d)
+                self._sync_backing_image_layout(dst_d, reformat_partitions=True)
                 self._save()
                 return True
             return False

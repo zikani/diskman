@@ -27,6 +27,8 @@ const MIME_TYPES = {
 
 const children = [];
 let shuttingDown = false;
+let desktopReady = false;
+let installStatus = 'Checking runtime dependencies...';
 
 function hasCmd(cmd) {
   const res = spawnSync('which', [cmd], { stdio: 'ignore' });
@@ -38,17 +40,33 @@ function hasPythonDeps() {
   return res.status === 0;
 }
 
-function ensureRuntimeDependencies() {
-  const ready =
+function runtimeReady() {
+  return (
     hasCmd('Xvfb') &&
     hasCmd('openbox') &&
     hasCmd('x11vnc') &&
     hasCmd('websockify') &&
     fs.existsSync(NOVNC_DIR) &&
-    hasPythonDeps();
+    hasPythonDeps()
+  );
+}
 
-  if (ready) return;
+function runCmdAsync(cmd, args, env) {
+  return new Promise((resolve) => {
+    const proc = spawn(cmd, args, { env, stdio: 'inherit' });
+    children.push(proc);
+    proc.on('exit', (code) => resolve(code ?? 1));
+    proc.on('error', () => resolve(1));
+  });
+}
 
+async function ensureRuntimeDependenciesAsync() {
+  if (runtimeReady()) {
+    installStatus = 'Runtime ready';
+    return true;
+  }
+
+  installStatus = 'Installing X11, noVNC, and PyQt5 runtime packages...';
   console.log('[diskman] Installing missing X11 / noVNC / PyQt5 runtime packages...');
   const pkgs = [
     'xvfb', 'openbox', 'x11vnc', 'websockify', 'novnc',
@@ -58,14 +76,16 @@ function ensureRuntimeDependencies() {
     'libxcb-render-util0', 'libgl1',
   ];
   const env = { ...process.env, DEBIAN_FRONTEND: 'noninteractive' };
-  spawnSync('apt-get', ['update'], { env, stdio: 'inherit' });
-  const installRes = spawnSync('apt-get', ['install', '-y', '--no-install-recommends', ...pkgs], {
-    env,
-    stdio: 'inherit',
-  });
-  if (installRes.status !== 0) {
-    console.error('[diskman] Warning: apt-get install exited with status', installRes.status);
+  await runCmdAsync('apt-get', ['update'], env);
+  if (shuttingDown) return false;
+  const status = await runCmdAsync('apt-get', ['install', '-y', '--no-install-recommends', ...pkgs], env);
+  if (status !== 0) {
+    console.error('[diskman] Warning: apt-get install exited with status', status);
+    installStatus = `Dependency setup failed (exit ${status})`;
+    return false;
   }
+  installStatus = 'Runtime ready';
+  return true;
 }
 
 function cleanupDisplayLock() {
@@ -106,11 +126,14 @@ function shutdown() {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-function startDesktopStack() {
-  ensureRuntimeDependencies();
+async function startDesktopStack() {
+  const ok = await ensureRuntimeDependenciesAsync();
+  if (!ok || shuttingDown) return;
+
   cleanupDisplayLock();
+  const runtimeDir = `/tmp/runtime-${typeof process.getuid === 'function' ? process.getuid() : 'diskman'}`;
   try {
-    fs.mkdirSync('/tmp/runtime-root', { recursive: true, mode: 0o700 });
+    fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   } catch (_) {}
 
   const displayEnv = {
@@ -118,7 +141,7 @@ function startDesktopStack() {
     DISPLAY,
     QT_X11_NO_MITSHM: '1',
     PYTHONUNBUFFERED: '1',
-    XDG_RUNTIME_DIR: '/tmp/runtime-root',
+    XDG_RUNTIME_DIR: runtimeDir,
   };
 
   spawnProc('Xvfb', [DISPLAY, '-screen', '0', '1280x800x24', '-ac']);
@@ -141,6 +164,23 @@ function startDesktopStack() {
 
     spawnProc('websockify', [`127.0.0.1:${WS_PORT}`, `127.0.0.1:${VNC_PORT}`]);
 
+    const waitForWsReady = (attempts = 0) => {
+      if (shuttingDown) return;
+      const sock = net.connect(WS_PORT, '127.0.0.1', () => {
+        sock.destroy();
+        desktopReady = true;
+      });
+      sock.on('error', () => {
+        sock.destroy();
+        if (attempts < 30) {
+          setTimeout(() => waitForWsReady(attempts + 1), 200);
+        } else {
+          desktopReady = true;
+        }
+      });
+    };
+    waitForWsReady();
+
     const launchApp = () => {
       if (shuttingDown) return;
       const appProc = spawnProc('python3', ['main.py'], {
@@ -159,15 +199,56 @@ function startDesktopStack() {
   }, 600);
 }
 
+function renderBootPage() {
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>DiskMan Desktop Starting...</title>
+  <meta http-equiv="refresh" content="3">
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #1e293b; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 28px 36px; text-align: center; box-shadow: 0 4px 16px rgba(15,23,42,0.06); }
+    h1 { font-size: 18px; margin: 0 0 8px; color: #0f172a; }
+    p { font-size: 13px; color: #64748b; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Starting DiskMan Desktop</h1>
+    <p>${installStatus}</p>
+  </div>
+</body>
+</html>`;
+}
+
+function renderReadyRedirectPage() {
+  const target = '/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=1000&path=websockify';
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>DiskMan Desktop</title>
+  <meta http-equiv="refresh" content="0;url=${target}">
+  <script>window.location.replace(${JSON.stringify(target)});</script>
+</head>
+<body></body>
+</html>`;
+}
+
 function startHttpProxyServer() {
   const server = http.createServer((req, res) => {
     const reqUrl = (req.url || '/').split('?')[0];
 
+    if (!desktopReady || !fs.existsSync(NOVNC_DIR)) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(renderBootPage());
+      return;
+    }
+
     if (reqUrl === '/' || reqUrl === '/index.html') {
-      res.writeHead(302, {
-        Location: '/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=1000&path=websockify',
-      });
-      res.end();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(renderReadyRedirectPage());
       return;
     }
 
@@ -222,10 +303,15 @@ function startHttpProxyServer() {
     });
   });
 
+  server.on('error', (err) => {
+    console.error('[diskman] HTTP server error:', err.message);
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`DiskMan noVNC server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startDesktopStack();
+// Bind port 3000 immediately so dev server health checks pass while desktop dependencies boot
 startHttpProxyServer();
+startDesktopStack();

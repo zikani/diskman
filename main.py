@@ -1,10 +1,15 @@
 import argparse
 import os
 import sys
-from PyQt5.QtWidgets import QApplication, QMessageBox
+from PyQt5.QtWidgets import QApplication, QDialog
 from PyQt5.QtGui import QIcon
-from ui.main_window import MainWindow
+
+from core.settings_service import SettingsService
 from core.utils import configure_logging, is_admin, run_as_admin
+from ui.main_window import MainWindow
+from ui.theme import apply_theme
+from ui.widgets.dialogs import ConfirmOperationDialog, CustomMessageBox
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="DiskMan application")
@@ -18,55 +23,49 @@ def main():
     configure_logging(debug=args.debug)
     os.environ["DISKMAN_SAFE_MODE"] = "1" if args.safe else "0"
 
-    # Create the application
     app = QApplication(sys.argv)
-    
-    # Check for admin privileges if not in safe mode
-    if not args.safe and not is_admin():
-        reply = QMessageBox.question(
-            None, 
-            "Administrator Privileges Required",
-            "DiskMan requires administrator privileges to manage disks. \n\n"
-            "Would you like to restart the application as administrator?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes
-        )
-        if reply == QMessageBox.Yes:
-            if run_as_admin():
-                sys.exit(0)
-            else:
-                QMessageBox.critical(
-                    None,
-                    "Elevation Failed",
-                    "Failed to restart with administrator privileges. \n"
-                    "Please run the application manually as administrator."
-                )
-                sys.exit(1)
-        else:
-            # User declined, but we can still run in safe mode or exit
-            QMessageBox.warning(
-                None,
-                "Limited Privileges",
-                "DiskMan will run in SAFE MODE because administrator privileges were declined. \n"
-                "Write operations will be disabled."
-            )
-            os.environ["DISKMAN_SAFE_MODE"] = "1"
-            args.safe = True
-    
-    # Set application style
-    app.setStyle('Fusion')
-    
-    # Set application icon globally
+    app.setStyle("Fusion")
+
+    # Apply user's saved theme before displaying any frameless startup prompts
+    settings = SettingsService()
+    apply_theme(None, settings.get("theme", "Light (Default)"))
+
     icon_path = os.path.join(os.path.dirname(__file__), "diskman.ico")
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
-    
-    # Create and show the main window
+
+    # Check for admin privileges if not in safe mode using DiskMan frameless dialogs
+    if not args.safe and not is_admin():
+        prompt = ConfirmOperationDialog(
+            "Administrator Privileges Required",
+            "DiskMan requires administrator privileges to manage physical disks.",
+            subtext="Would you like to restart the application with elevated privileges, or continue in Safe Mode with physical drive protection?",
+            warning=True,
+        )
+        if prompt.exec_() == QDialog.Accepted:
+            if run_as_admin():
+                sys.exit(0)
+            else:
+                CustomMessageBox(
+                    "Elevation Failed",
+                    "Failed to restart with administrator privileges. Please run DiskMan manually with sudo or administrator access.",
+                    warning=True,
+                ).exec_()
+                sys.exit(1)
+        else:
+            CustomMessageBox(
+                "Limited Privileges",
+                "DiskMan will run in SAFE MODE because elevated privileges were declined. Physical block write operations are disabled; workspace disk images remain available.",
+                warning=True,
+            ).exec_()
+            os.environ["DISKMAN_SAFE_MODE"] = "1"
+            args.safe = True
+
     window = MainWindow(safe_mode=args.safe, debug_mode=args.debug)
     window.show()
-    
-    # Run the application
+
     sys.exit(app.exec_())
+
 
 if __name__ == "__main__":
     main()

@@ -41,17 +41,30 @@ class ConvertDiskOperation(BaseOperation):
             if cancelled := self._run_step(0.50, "Backing up partition table header...", 0.06):
                 return cancelled
 
-            if (not safe_mode) and img_path and os.path.isfile(img_path):
-                with open(img_path, "r+b") as wf:
-                    wf.seek(510)
-                    wf.write(b"\x55\xAA")
-                    if self.target_type == PartitionTableType.GPT:
-                        wf.seek(512)
-                        wf.write(b"EFI PART\x00\x00\x01\x00" + struct.pack("<I", 92))
-                    else:
-                        wf.seek(512)
-                        wf.write(b"\x00" * 16)
-                    wf.flush()
+            disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
+            if (not safe_mode) and img_path and os.path.isfile(img_path) and disk:
+                from ...linux_disk_engine import LinuxDiskEngine
+                pt_specs = [
+                    {
+                        "fs": p.get("file_system", "NTFS"),
+                        "size_gb": float(p.get("total", 0)) / (1024 ** 3),
+                        "start_byte": store.get_partition_offset_bytes(disk, p.get("device", "")),
+                        "label": p.get("label", ""),
+                        "type": "Primary" if self.target_type == PartitionTableType.GPT else p.get("type", "Primary"),
+                        "role": "system" if p.get("system") or p.get("active") else "data",
+                        "letter": p.get("device", ""),
+                    }
+                    for p in disk.get("partitions", [])
+                    if p.get("type") != "Unallocated"
+                ]
+                ok, conv_msg = LinuxDiskEngine.write_partition_table(
+                    img_path,
+                    self.target_type.value.upper(),
+                    pt_specs,
+                    int(disk.get("size_bytes", 0)),
+                )
+                if not ok:
+                    raise RuntimeError(conv_msg)
 
             if cancelled := self._run_step(0.75, f"Writing {self.target_type.value.upper()} partition table...", 0.08):
                 return cancelled

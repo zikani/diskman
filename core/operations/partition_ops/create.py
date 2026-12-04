@@ -81,22 +81,19 @@ class CreatePartitionOperation(BaseOperation):
                 if cancelled := self._run_step(0.30, "Writing GPT/MBR partition table entry...", 0.12):
                     return cancelled
 
-                img_path = DiskStateStore.get_instance().get_image_path_for_disk(self.disk_id)
-                if (not safe_mode) and img_path and os.path.isfile(img_path):
-                    # Format a small real filesystem scratch region / write volume header
-                    if self.fs_type == FileSystem.EXT4 and shutil.which("mkfs.ext4"):
-                        probe_img = f"{img_path}.part_probe.tmp"
-                        try:
-                            with open(probe_img, "wb") as pf:
-                                pf.truncate(4 * 1024 * 1024)
-                            cmd = ["mkfs.ext4", "-F", "-q"]
-                            if self.label:
-                                cmd.extend(["-L", self.label[:16]])
-                            cmd.append(probe_img)
-                            subprocess.run(cmd, capture_output=True, timeout=5, check=False)
-                        finally:
-                            if os.path.exists(probe_img):
-                                os.remove(probe_img)
+                store = DiskStateStore.get_instance()
+                disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
+                img_path = store.get_image_path_for_disk(self.disk_id)
+                if (not safe_mode) and disk and img_path and os.path.isfile(img_path):
+                    from ...linux_disk_engine import LinuxDiskEngine
+                    un_off = next(
+                        (store.get_partition_offset_bytes(disk, p.get("device", ""))
+                         for p in disk.get("partitions", []) if p.get("type") == "Unallocated"),
+                        1024 * 1024,
+                    )
+                    LinuxDiskEngine.format_partition_slice(
+                        img_path, un_off, self.size, self.fs_type.value, label=self.label, cluster_size=self.alignment or 4096
+                    )
 
                 format_delay = 0.08 if self.quick_format else 0.18
                 if cancelled := self._run_step(0.55, f"Formatting new partition as {self.fs_type.value.upper()}...", format_delay):

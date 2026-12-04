@@ -45,11 +45,18 @@ class CheckFilesystemOperation(BaseOperation):
             if cancelled := self._run_step(0.55, f"Checking journal & allocation bitmaps ({checked_files} entries)...", 0.12):
                 return cancelled
 
-            # Run e2fsck on image file if ext4 image & not safe_mode
-            if (not safe_mode) and disk and disk.get("image_path") and shutil.which("e2fsck"):
-                img_path = disk["image_path"]
-                if os.path.isfile(img_path):
-                    subprocess.run(["e2fsck", "-n", img_path], capture_output=True, timeout=3, check=False)
+            if (not safe_mode) and disk and part and disk.get("image_path"):
+                from ...linux_disk_engine import LinuxDiskEngine
+                offset_b = store.get_partition_offset_bytes(disk, self.partition_id)
+                ok, check_detail = LinuxDiskEngine.check_filesystem_slice(
+                    disk["image_path"],
+                    offset_b,
+                    int(part.get("total", 0)),
+                    part.get("file_system", "EXT4"),
+                    fix_errors=self.fix_errors,
+                )
+                if not ok and "Root privileges" not in check_detail:
+                    logger.debug("Filesystem slice notice for %s: %s", self.partition_id, check_detail)
 
             if self.fix_errors:
                 if cancelled := self._run_step(0.80, "Verifying cross-linked clusters & fixing metadata...", 0.10):

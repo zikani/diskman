@@ -13,6 +13,8 @@ from .set_readonly import SetReadOnlyOperation
 from .wipe_partition import WipePartitionOperation
 from .recover_partition import RecoverPartitionOperation
 from .merge import MergePartitionsOperation
+from .convert_type import ConvertPartitionTypeOperation
+from .change_cluster_size import ChangeClusterSizeOperation
 
 __all__ = [
     'CreatePartitionOperation',
@@ -29,5 +31,7 @@ __all__ = [
     'SetReadOnlyOperation',
     'WipePartitionOperation',
     'RecoverPartitionOperation',
-    'MergePartitionsOperation'
+    'MergePartitionsOperation',
+    'ConvertPartitionTypeOperation',
+    'ChangeClusterSizeOperation'
 ]

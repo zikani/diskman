@@ -14,9 +14,18 @@ from PyQt5.QtGui import (
     QLinearGradient, QPainterPath,
 )
 
+from core.disk_store import DiskStateStore
+from core.linux_disk_engine import LinuxDiskEngine
 from core.operations.disk_ops.surface_test import SurfaceTestOperation
+from core.settings_service import SettingsService
 from core.toolkit import ToolkitService
+from core.utils import run_as_admin
+from ui.theme import get_theme_tokens
 from .diskman_pages import load_svg_icon, format_capacity, hex_to_rgba
+
+
+def _dialog_tokens():
+    return get_theme_tokens(SettingsService().get("theme", "Light (Default)"))
 
 
 # ---------------------------------------------------------------------------
@@ -29,10 +38,13 @@ class DonutUsageWidget(QWidget):
     def __init__(self, used_bytes: float, total_bytes: float, parent=None):
         super().__init__(parent)
         self.used_bytes = max(0.0, float(used_bytes or 0.0))
-        self.total_bytes = max(1.0, float(total_bytes or 1.0))
+        self.raw_total_bytes = float(total_bytes or 0.0)
+        self.total_bytes = max(1.0, self.raw_total_bytes)
         self.setFixedSize(138, 138)
 
     def paintEvent(self, event):
+        t = _dialog_tokens()
+        is_dark = t["mode"] == "dark"
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
@@ -40,12 +52,13 @@ class DonutUsageWidget(QWidget):
         thickness = 15
 
         # Unused / track ring
-        pen_bg = QPen(QColor("#e8eef7"), thickness, Qt.SolidLine, Qt.FlatCap)
+        track_color = QColor("#334155") if is_dark else QColor("#e8eef7")
+        pen_bg = QPen(track_color, thickness, Qt.SolidLine, Qt.FlatCap)
         painter.setPen(pen_bg)
         painter.drawEllipse(rect)
 
         # Used arc (starts at 12 o'clock, clockwise)
-        ratio = min(1.0, max(0.0, self.used_bytes / self.total_bytes))
+        ratio = min(1.0, max(0.0, self.used_bytes / self.total_bytes)) if self.raw_total_bytes > 0 else 0.0
         span = -int(round(ratio * 360 * 16))
         if span != 0:
             pen_fg = QPen(QColor("#5d93f5"), thickness, Qt.SolidLine, Qt.FlatCap)
@@ -53,7 +66,7 @@ class DonutUsageWidget(QWidget):
             painter.drawArc(rect, 90 * 16, span)
 
         # Center text: "Total" / capacity
-        painter.setPen(QColor("#1e293b"))
+        painter.setPen(QColor(t["text_primary"]))
         painter.setFont(QFont("Arial", 9, QFont.Bold))
         painter.drawText(
             QRect(16, self.height() // 2 - 20, self.width() - 32, 18),
@@ -61,10 +74,11 @@ class DonutUsageWidget(QWidget):
             "Total",
         )
         painter.setFont(QFont("Arial", 10, QFont.Bold))
+        cap_label = format_capacity(self.raw_total_bytes) if self.raw_total_bytes > 0 else "Unavailable"
         painter.drawText(
             QRect(12, self.height() // 2 - 2, self.width() - 24, 22),
             Qt.AlignCenter,
-            format_capacity(self.total_bytes),
+            cap_label,
         )
 
 
@@ -80,6 +94,8 @@ class RadialGaugeWidget(QWidget):
         self.setFixedSize(54, 72)
 
     def paintEvent(self, event):
+        t = _dialog_tokens()
+        inner_fill = QColor(t["card_bg"])
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
@@ -93,6 +109,9 @@ class RadialGaugeWidget(QWidget):
             if self.accent == "#ea580c":
                 grad.setColorAt(0.0, QColor("#fb923c"))
                 grad.setColorAt(1.0, QColor("#ea580c"))
+            elif self.accent == "#64748b":
+                grad.setColorAt(0.0, QColor("#94a3b8"))
+                grad.setColorAt(1.0, QColor("#64748b"))
             else:
                 grad.setColorAt(0.0, QColor("#4ade80"))
                 grad.setColorAt(1.0, QColor("#16a34a"))
@@ -102,10 +121,9 @@ class RadialGaugeWidget(QWidget):
             painter.drawPie(arc_rect, 90 * 16, 180 * 16)
 
             inner_r = 12
-            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.setBrush(QBrush(inner_fill))
             painter.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
 
-            # Needle pointing left-ish (or tuned by percent)
             angle_deg = 125 + self.percent * 110
             rad = math.radians(angle_deg)
             nx = cx + math.cos(rad) * (radius - 2)
@@ -118,13 +136,16 @@ class RadialGaugeWidget(QWidget):
             arc_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
 
             grad = QLinearGradient(0, 0, 0, h)
-            grad.setColorAt(0.0, QColor("#38bdf8"))
-            grad.setColorAt(1.0, QColor("#1d74f5"))
+            if self.accent == "#64748b":
+                grad.setColorAt(0.0, QColor("#94a3b8"))
+                grad.setColorAt(1.0, QColor("#64748b"))
+            else:
+                grad.setColorAt(0.0, QColor("#38bdf8"))
+                grad.setColorAt(1.0, QColor("#1d74f5"))
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(grad))
             painter.drawPie(arc_rect, 90 * 16, 180 * 16)
 
-            # White tick marks around left rim
             painter.setPen(QPen(QColor(255, 255, 255, 190), 1.1))
             for deg in range(100, 265, 10):
                 rad = math.radians(deg)
@@ -136,10 +157,9 @@ class RadialGaugeWidget(QWidget):
 
             inner_r = 14
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(QColor("#eff6ff")))
+            painter.setBrush(QBrush(QColor(t["accent_soft"]) if self.accent != "#64748b" else inner_fill))
             painter.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
 
-            # Needle knob on left edge
             angle_deg = 135 + self.percent * 90
             rad = math.radians(angle_deg)
             kx = cx + math.cos(rad) * radius
@@ -147,7 +167,7 @@ class RadialGaugeWidget(QWidget):
             painter.setPen(QPen(QColor("#ffffff"), 2))
             painter.drawLine(QPointF(cx, cy), QPointF(kx, ky))
             painter.setBrush(QBrush(QColor("#ffffff")))
-            painter.setPen(QPen(QColor("#1d74f5"), 1.5))
+            painter.setPen(QPen(QColor(self.accent), 1.5))
             painter.drawEllipse(QPointF(kx, ky), 4, 4)
 
 
@@ -332,13 +352,15 @@ class DialogPartitionTile(QFrame):
         self.update()
 
     def paintEvent(self, event):
+        t = _dialog_tokens()
+        is_dark = t["mode"] == "dark"
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
 
         if self.selected or self.checked:
-            painter.setPen(QPen(QColor("#1d74f5"), 1.6))
-            painter.setBrush(QBrush(QColor("#f9fbff")))
+            painter.setPen(QPen(QColor(t["accent"]), 1.6))
+            painter.setBrush(QBrush(QColor(t["accent_soft"])))
             painter.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 4, 4)
 
         ptype = self.part.get("type", "Primary")
@@ -364,16 +386,16 @@ class DialogPartitionTile(QFrame):
 
         right_pad = 22 if self.checkable else 6
         painter.setFont(QFont("Arial", 9, QFont.Bold if (self.selected or self.checked) else QFont.Medium))
-        painter.setPen(QColor("#1d74f5" if (self.selected or self.checked) else "#1e293b"))
+        painter.setPen(QColor(t["accent"] if (self.selected or self.checked) else t["text_primary"]))
         fm = QFontMetrics(painter.font())
         elided_title = fm.elidedText(title_txt, Qt.ElideRight, max(20, w - 12 - right_pad))
         painter.drawText(QRect(7, 4, max(20, w - 12 - right_pad), 16), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
 
-        # Optional Merge checkbox (top-right corner, matching merge_8dd8a5e8.JPG)
+        # Optional Merge checkbox
         if self.checkable and ptype != "Unallocated":
             cb_rect = QRectF(w - 19, 5, 13, 13)
             if self.checked:
-                bg = QColor("#94a3b8") if self.disabled_check else QColor("#1d74f5")
+                bg = QColor("#94a3b8") if self.disabled_check else QColor(t["accent"])
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QBrush(bg))
                 painter.drawRoundedRect(cb_rect, 2.5, 2.5)
@@ -381,18 +403,18 @@ class DialogPartitionTile(QFrame):
                 painter.drawLine(QPointF(w - 16, 11.5), QPointF(w - 13.5, 14))
                 painter.drawLine(QPointF(w - 13.5, 14), QPointF(w - 9, 8.5))
             else:
-                painter.setPen(QPen(QColor("#94a3b8"), 1.2))
-                painter.setBrush(QBrush(QColor("#ffffff")))
+                painter.setPen(QPen(QColor(t["border_strong"]), 1.2))
+                painter.setBrush(QBrush(QColor(t["input_bg"])))
                 painter.drawRoundedRect(cb_rect, 2.5, 2.5)
 
         # Usage bar (middle)
         bar_rect = QRectF(7, 25, max(16, w - 14), 13)
         if ptype == "Unallocated":
-            painter.setPen(QPen(QColor("#cbd5e1"), 1, Qt.DashLine))
-            painter.setBrush(QBrush(QColor("#eef2f6")))
+            painter.setPen(QPen(QColor(t["border_strong"]), 1, Qt.DashLine))
+            painter.setBrush(QBrush(QColor(t["subtle_bg"])))
             painter.drawRoundedRect(bar_rect, 3, 3)
         else:
-            bg_c = QColor("#fbe0e0") if is_low else QColor("#e5eefc")
+            bg_c = QColor("#7f1d1d" if is_dark else "#fbe0e0") if is_low else QColor("#1e3a5f" if is_dark else "#e5eefc")
             fg_c = QColor("#f27979") if is_low else QColor("#679ef6")
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(bg_c))
@@ -404,13 +426,13 @@ class DialogPartitionTile(QFrame):
             if self.show_handles:
                 for hx in (bar_rect.left(), bar_rect.right()):
                     cy = bar_rect.center().y()
-                    painter.setPen(QPen(QColor("#1e293b"), 1.4))
-                    painter.setBrush(QBrush(QColor("#ffffff")))
+                    painter.setPen(QPen(QColor(t["text_primary"]), 1.4))
+                    painter.setBrush(QBrush(QColor(t["card_bg"])))
                     painter.drawEllipse(QPointF(hx, cy), 4.5, 4.5)
 
         # Size line (bottom)
         painter.setFont(QFont("Arial", 8))
-        painter.setPen(QColor("#dc2626") if is_low else QColor("#64748b"))
+        painter.setPen(QColor("#dc2626") if is_low else QColor(t["text_secondary"]))
         painter.drawText(QRect(7, 43, max(20, w - 14), 16), Qt.AlignLeft | Qt.AlignVCenter, format_capacity(total_b))
 
     def mousePressEvent(self, event):
@@ -451,13 +473,14 @@ class DialogDiskStrip(QFrame):
         self.resizable_handles = resizable_handles
         self.tiles = []
 
+        t = _dialog_tokens()
         self.setObjectName("dialogDiskStrip")
-        self.setStyleSheet("""
-            QFrame#dialogDiskStrip {
-                background: #ffffff;
-                border: 1px solid #d8e1ec;
+        self.setStyleSheet(f"""
+            QFrame#dialogDiskStrip {{
+                background: {t['card_bg']};
+                border: 1px solid {t['border']};
                 border-radius: 6px;
-            }
+            }}
         """)
 
         layout = QHBoxLayout(self)
@@ -472,11 +495,11 @@ class DialogDiskStrip(QFrame):
             ll.setContentsMargins(0, 2, 4, 2)
             ll.setSpacing(2)
             d_lbl = QLabel(f"Disk {disk_index}")
-            d_lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #1e293b; border: none;")
+            d_lbl.setStyleSheet(f"font-size: 12px; font-weight: bold; color: {t['text_primary']}; border: none;")
             sz_lbl = QLabel(f"{disk_info.size_gb:.2f} GB")
-            sz_lbl.setStyleSheet("font-size: 10px; color: #64748b; border: none;")
+            sz_lbl.setStyleSheet(f"font-size: 10px; color: {t['text_secondary']}; border: none;")
             tb_lbl = QLabel(f"{getattr(disk_info, 'layout_type', 'Basic')}, {getattr(disk_info, 'partition_table', 'GPT')}")
-            tb_lbl.setStyleSheet("font-size: 10px; color: #64748b; border: none;")
+            tb_lbl.setStyleSheet(f"font-size: 10px; color: {t['text_secondary']}; border: none;")
             ll.addWidget(d_lbl)
             ll.addWidget(sz_lbl)
             ll.addWidget(tb_lbl)
@@ -535,83 +558,88 @@ class DiskManStyledDialog(QDialog):
                  menu_button: bool = False, width: int = 580):
         super().__init__(parent)
         self._drag_pos = None
+        t = _dialog_tokens()
+        self._tokens = t
         self.setWindowTitle(title)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setModal(True)
         self.setMinimumWidth(width)
         self.setObjectName("framelessDialog")
-        self.setStyleSheet("""
-            QDialog#framelessDialog {
-                background-color: #ffffff;
-                border: 1px solid #cfd8e3;
-            }
-            QLabel#dialogSubtitle {
+        self.setStyleSheet(f"""
+            QDialog#framelessDialog {{
+                background-color: {t['surface_bg']};
+                border: 1px solid {t['border_strong']};
+            }}
+            QLabel {{
+                color: {t['text_primary']};
+            }}
+            QLabel#dialogSubtitle {{
                 font-size: 12px;
-                color: #64748b;
+                color: {t['text_secondary']};
                 border: none;
-            }
-            QLabel#fieldLabel {
+            }}
+            QLabel#fieldLabel {{
                 font-size: 12px;
                 font-weight: 600;
-                color: #334155;
+                color: {t['text_primary']};
                 border: none;
-            }
-            QLabel#hintLabel {
+            }}
+            QLabel#hintLabel {{
                 font-size: 12px;
-                color: #475569;
+                color: {t['text_secondary']};
                 border: none;
-            }
-            QLabel#warningLabel {
+            }}
+            QLabel#warningLabel {{
                 font-size: 12px;
                 color: #d97706;
                 font-weight: 600;
                 border: none;
-            }
-            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
+            }}
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
                 min-height: 32px;
-                border: 1px solid #d5dde7;
+                border: 1px solid {t['border_strong']};
                 border-radius: 4px;
                 padding: 0 10px;
-                background: #ffffff;
-                color: #1e293b;
+                background: {t['input_bg']};
+                color: {t['text_primary']};
                 font-size: 12px;
-            }
-            QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
-                border: 1px solid #93c5fd;
-            }
-            QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-                border: 1px solid #1d74f5;
-            }
-            QComboBox::drop-down {
+            }}
+            QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
+                border: 1px solid {t['accent']};
+            }}
+            QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+                border: 1px solid {t['accent']};
+            }}
+            QComboBox::drop-down {{
                 border: none;
                 width: 24px;
                 background: transparent;
-            }
-            QSpinBox::up-button, QDoubleSpinBox::up-button {
+            }}
+            QSpinBox::up-button, QDoubleSpinBox::up-button {{
                 subcontrol-origin: border;
                 subcontrol-position: top right;
                 width: 22px;
                 border: none;
                 background: transparent;
                 border-top-right-radius: 4px;
-            }
-            QSpinBox::down-button, QDoubleSpinBox::down-button {
+            }}
+            QSpinBox::down-button, QDoubleSpinBox::down-button {{
                 subcontrol-origin: border;
                 subcontrol-position: bottom right;
                 width: 22px;
                 border: none;
                 background: transparent;
                 border-bottom-right-radius: 4px;
-            }
+            }}
             QSpinBox::up-button:hover, QSpinBox::down-button:hover,
-            QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
-                background: #eef2f7;
-            }
-            QCheckBox {
+            QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+                background: {t['hover_bg']};
+            }}
+            QCheckBox {{
                 font-size: 12px;
-                color: #1e293b;
+                color: {t['text_primary']};
                 spacing: 8px;
-            }
+            }}
         """)
 
         outer = QVBoxLayout(self)
@@ -624,7 +652,8 @@ class DiskManStyledDialog(QDialog):
 
         # Content Container
         content = QWidget()
-        content.setStyleSheet("background: #ffffff;")
+        content.setObjectName("dialogContent")
+        content.setStyleSheet(f"QWidget#dialogContent {{ background: {t['surface_bg']}; }}")
         cl = QVBoxLayout(content)
         cl.setContentsMargins(22, 12, 22, 18)
         cl.setSpacing(12)
@@ -653,13 +682,13 @@ class DiskManStyledDialog(QDialog):
         self.primary_btn.setFixedHeight(32)
         self.primary_btn.setMinimumWidth(96)
         self.primary_btn.setCursor(Qt.PointingHandCursor)
-        self.primary_btn.setStyleSheet("""
-            QPushButton {
-                background: #1d74f5; color: #ffffff; border: none;
+        self.primary_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {t['accent']}; color: #ffffff; border: none;
                 border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 18px;
-            }
-            QPushButton:hover { background: #1663d6; }
-            QPushButton:disabled { background: #e8ecf2; color: #94a3b8; }
+            }}
+            QPushButton:hover {{ background: {t['accent_hover']}; }}
+            QPushButton:disabled {{ background: {t['border']}; color: {t['text_muted']}; }}
         """)
         self.primary_btn.clicked.connect(self.accept)
 
@@ -667,12 +696,12 @@ class DiskManStyledDialog(QDialog):
         self.secondary_btn.setFixedHeight(32)
         self.secondary_btn.setMinimumWidth(96)
         self.secondary_btn.setCursor(Qt.PointingHandCursor)
-        self.secondary_btn.setStyleSheet("""
-            QPushButton {
-                background: #e1eaf9; color: #1d74f5; border: none;
+        self.secondary_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {t['accent_soft']}; color: {t['accent']}; border: none;
                 border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 18px;
-            }
-            QPushButton:hover { background: #d0def7; }
+            }}
+            QPushButton:hover {{ background: {t['hover_bg']}; }}
         """)
         self.secondary_btn.clicked.connect(self.reject)
 
@@ -683,16 +712,17 @@ class DiskManStyledDialog(QDialog):
         outer.addWidget(content, 1)
 
     def _build_title_bar(self, title: str, show_help: bool, menu_button: bool) -> QFrame:
+        t = self._tokens
         bar = QFrame()
         bar.setObjectName("dialogTitleBar")
         bar.setFixedHeight(38)
-        bar.setStyleSheet("QFrame#dialogTitleBar { background: #ffffff; border: none; }")
+        bar.setStyleSheet(f"QFrame#dialogTitleBar {{ background: {t['surface_bg']}; border: none; }}")
         hl = QHBoxLayout(bar)
         hl.setContentsMargins(16, 4, 8, 0)
         hl.setSpacing(4)
 
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("font-size: 13px; font-weight: 500; color: #1e293b; border: none;")
+        self.title_label.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {t['text_primary']}; border: none;")
         hl.addWidget(self.title_label)
         hl.addStretch()
 
@@ -700,9 +730,9 @@ class DiskManStyledDialog(QDialog):
             mbtn = QPushButton("≡")
             mbtn.setFixedSize(28, 26)
             mbtn.setToolTip("Options")
-            mbtn.setStyleSheet("""
-                QPushButton { background: transparent; border: none; color: #64748b; font-size: 15px; border-radius: 4px; }
-                QPushButton:hover { background: #f1f5f9; color: #0f172a; }
+            mbtn.setStyleSheet(f"""
+                QPushButton {{ background: transparent; border: none; color: {t['text_secondary']}; font-size: 15px; border-radius: 4px; }}
+                QPushButton:hover {{ background: {t['hover_bg']}; color: {t['text_primary']}; }}
             """)
             hl.addWidget(mbtn)
         elif show_help:
@@ -710,9 +740,9 @@ class DiskManStyledDialog(QDialog):
             hbtn.setFixedSize(28, 26)
             hbtn.setToolTip("Help")
             hbtn.setCursor(Qt.PointingHandCursor)
-            hbtn.setStyleSheet("""
-                QPushButton { background: transparent; border: none; color: #64748b; font-size: 13px; border-radius: 4px; }
-                QPushButton:hover { background: #f1f5f9; color: #0f172a; }
+            hbtn.setStyleSheet(f"""
+                QPushButton {{ background: transparent; border: none; color: {t['text_secondary']}; font-size: 13px; border-radius: 4px; }}
+                QPushButton:hover {{ background: {t['hover_bg']}; color: {t['text_primary']}; }}
             """)
             hbtn.clicked.connect(self._on_help_clicked)
             hl.addWidget(hbtn)
@@ -720,9 +750,9 @@ class DiskManStyledDialog(QDialog):
         cbtn = QPushButton("✕")
         cbtn.setFixedSize(28, 26)
         cbtn.setCursor(Qt.PointingHandCursor)
-        cbtn.setStyleSheet("""
-            QPushButton { background: transparent; border: none; color: #64748b; font-size: 12px; font-weight: bold; border-radius: 4px; }
-            QPushButton:hover { background: #e81123; color: #ffffff; }
+        cbtn.setStyleSheet(f"""
+            QPushButton {{ background: transparent; border: none; color: {t['text_secondary']}; font-size: 12px; font-weight: bold; border-radius: 4px; }}
+            QPushButton:hover {{ background: #e81123; color: #ffffff; }}
         """)
         cbtn.clicked.connect(self.reject)
         hl.addWidget(cbtn)
@@ -776,6 +806,7 @@ class DiskManStyledDialog(QDialog):
 
     def _add_alert_row(self, text: str, warning: bool = True, subtext: str = ""):
         """DiskMan Delete/Confirm style alert row with large circular icon on left."""
+        t = self._tokens
         row = QHBoxLayout()
         row.setContentsMargins(6, 10, 6, 10)
         row.setSpacing(16)
@@ -789,8 +820,8 @@ class DiskManStyledDialog(QDialog):
                 color: #ffffff; border-radius: 19px; font-size: 20px; font-weight: bold; border: none;
             """)
         else:
-            badge.setStyleSheet("""
-                background: #1d74f5; color: #ffffff; border-radius: 19px;
+            badge.setStyleSheet(f"""
+                background: {t['accent']}; color: #ffffff; border-radius: 19px;
                 font-size: 18px; font-weight: bold; border: none;
             """)
         row.addWidget(badge, 0, Qt.AlignTop)
@@ -799,12 +830,12 @@ class DiskManStyledDialog(QDialog):
         col.setSpacing(4)
         main_lbl = QLabel(text)
         main_lbl.setWordWrap(True)
-        main_lbl.setStyleSheet("font-size: 15px; font-weight: 500; color: #0f172a; border: none;")
+        main_lbl.setStyleSheet(f"font-size: 15px; font-weight: 500; color: {t['text_primary']}; border: none;")
         col.addWidget(main_lbl)
         if subtext:
             sub_lbl = QLabel(subtext)
             sub_lbl.setWordWrap(True)
-            sub_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+            sub_lbl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; border: none;")
             col.addWidget(sub_lbl)
         row.addLayout(col, 1)
         self.body.addLayout(row)
@@ -859,37 +890,62 @@ class DeletePartitionDialog(DiskManStyledDialog):
 # ---------------------------------------------------------------------------
 
 class PropertiesDialog(DiskManStyledDialog):
-    """Frameless 3-tab DiskMan Details dialog (Usage Donut / Partition info / NTFS info)."""
+    """Frameless 3-tab DiskMan Details dialog backed by real block/superblock probing."""
 
-    def __init__(self, title, properties_list, parent=None, target_info=None):
-        super().__init__(title, "", parent, show_help=True, width=575)
-        self.setFixedHeight(350)
+    def __init__(self, title, properties_list, parent=None, target_info=None,
+                 disk_info=None, offset_bytes: int = 0):
+        super().__init__(title, "", parent, show_help=True, width=590)
+        self.setMinimumHeight(370)
+        t = self._tokens
         self._target = target_info or {}
+        self._disk_info = disk_info
+        self._offset_bytes = int(offset_bytes or 0)
 
-        # Extract numeric usage info
         total_b = float(self._target.get("total", 0) or 0)
         used_b = float(self._target.get("used", 0) or 0)
         free_b = float(self._target.get("free", max(0.0, total_b - used_b)) or 0)
-        if total_b <= 0:
-            total_b = 304.53 * (1024 ** 3)
-            used_b = 299.40 * (1024 ** 3)
-            free_b = total_b - used_b
         used_pct = (used_b / total_b * 100.0) if total_b > 0 else 0.0
-        free_pct = max(0.0, 100.0 - used_pct)
+        free_pct = max(0.0, 100.0 - used_pct) if total_b > 0 else 0.0
 
         dev_name = self._target.get("device") or title.replace("Properties — ", "").replace("Details - ", "")
-        fs_name = self._target.get("file_system", "NTFS") or "NTFS"
+        fs_name = self._target.get("file_system") or "Unavailable"
+
+        # Resolve backing path for real superblock/block geometry inspection
+        store = DiskStateStore.get_instance()
+        target_path = ""
+        if disk_info is not None:
+            target_path = getattr(disk_info, "image_path", "") or store.get_image_path_for_disk(disk_info.device) or ""
+        mp = self._target.get("mount_point", "")
+        if not target_path and mp and os.path.exists(mp):
+            target_path = mp
+        elif not target_path and disk_info is not None:
+            target_path = getattr(disk_info, "device", "")
+        elif not target_path and os.path.exists(str(dev_name)):
+            target_path = str(dev_name)
+
+        fs_meta = LinuxDiskEngine.inspect_filesystem_metadata(
+            target_path,
+            offset_bytes=self._offset_bytes,
+            reported_fs=fs_name,
+            reported_cluster=self._target.get("cluster_size"),
+        )
+        geom = LinuxDiskEngine.query_block_geometry(target_path)
 
         # Top centered underline tab bar
         tab_bar = QFrame()
-        tab_bar.setStyleSheet("border: none; border-bottom: 1px solid #edf0f5;")
+        tab_bar.setStyleSheet(f"border: none; border-bottom: 1px solid {t['divider']};")
         tbl = QHBoxLayout(tab_bar)
         tbl.setContentsMargins(0, 0, 0, 0)
         tbl.setSpacing(22)
         tbl.addStretch()
 
         self._tab_btns = []
-        tab_titles = ["Usage", "Partition info", f"{fs_name} info" if fs_name != "N/A" else "Filesystem info"]
+        tab_fs_label = fs_meta.get("fs_type") or fs_name
+        tab_titles = [
+            "Usage",
+            "Partition info",
+            f"{tab_fs_label} info" if tab_fs_label not in ("N/A", "Unavailable", "") else "Filesystem info",
+        ]
         for i, tab_lbl in enumerate(tab_titles):
             btn = QPushButton(tab_lbl)
             btn.setCursor(Qt.PointingHandCursor)
@@ -917,12 +973,14 @@ class PropertiesDialog(DiskManStyledDialog):
         info_col.setSpacing(12)
         info_col.addStretch()
         drive_hdr = QLabel(f"Drive: {dev_name}")
-        drive_hdr.setStyleSheet("font-size: 18px; font-weight: 700; color: #0f172a; border: none;")
+        drive_hdr.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {t['text_primary']}; border: none;")
         info_col.addWidget(drive_hdr)
 
+        used_str = format_capacity(used_b) if total_b > 0 else "Unavailable"
+        free_str = format_capacity(free_b) if total_b > 0 else "Unavailable"
         for swatch_color, label, cap_str, pct_str in [
-            ("#5d93f5", "Used:", format_capacity(used_b), f"{used_pct:.2f}%"),
-            ("#e8eef7", "Unused:", format_capacity(free_b), f"{free_pct:.2f}%"),
+            ("#5d93f5", "Used:", used_str, f"{used_pct:.2f}%" if total_b > 0 else "Unavailable"),
+            (t["progress_track"], "Unused:", free_str, f"{free_pct:.2f}%" if total_b > 0 else "Unavailable"),
         ]:
             r = QHBoxLayout()
             r.setSpacing(10)
@@ -932,12 +990,12 @@ class PropertiesDialog(DiskManStyledDialog):
             r.addWidget(sw)
             kl = QLabel(label)
             kl.setFixedWidth(68)
-            kl.setStyleSheet("font-size: 13px; color: #475569; border: none;")
+            kl.setStyleSheet(f"font-size: 13px; color: {t['text_secondary']}; border: none;")
             cl = QLabel(cap_str)
-            cl.setFixedWidth(84)
-            cl.setStyleSheet("font-size: 13px; color: #334155; font-weight: 500; border: none;")
+            cl.setFixedWidth(90)
+            cl.setStyleSheet(f"font-size: 13px; color: {t['text_primary']}; font-weight: 500; border: none;")
             pl = QLabel(pct_str)
-            pl.setStyleSheet("font-size: 13px; color: #475569; border: none;")
+            pl.setStyleSheet(f"font-size: 13px; color: {t['text_secondary']}; border: none;")
             r.addWidget(kl)
             r.addWidget(cl)
             r.addWidget(pl)
@@ -955,63 +1013,115 @@ class PropertiesDialog(DiskManStyledDialog):
         t2_g.setVerticalSpacing(7)
         for row_idx, (k, v) in enumerate(properties_list[:10]):
             kl = QLabel(f"{k}:")
-            kl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+            kl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; border: none;")
             vl = QLabel(str(v))
-            vl.setStyleSheet("font-size: 12px; color: #0f172a; font-weight: 500; border: none;")
+            vl.setStyleSheet(f"font-size: 12px; color: {t['text_primary']}; font-weight: 500; border: none;")
             t2_g.addWidget(kl, row_idx, 0)
             t2_g.addWidget(vl, row_idx, 1)
         t2_g.setColumnStretch(1, 1)
         t2_g.setRowStretch(len(properties_list) + 1, 1)
         self._stack.addWidget(t2)
 
-        # Tab 3: Filesystem / NTFS Geometry
+        # Tab 3: Probed Filesystem & Block Geometry (zero fabricated defaults)
         t3 = QWidget()
-        t3_g = QGridLayout(t3)
-        t3_g.setContentsMargins(18, 12, 18, 8)
+        t3_v = QVBoxLayout(t3)
+        t3_v.setContentsMargins(18, 12, 18, 8)
+        t3_v.setSpacing(8)
+        t3_g = QGridLayout()
         t3_g.setHorizontalSpacing(22)
         t3_g.setVerticalSpacing(7)
-        sectors = int(total_b / 512)
+
+        bps = fs_meta.get("bytes_per_sector") or geom.get("bytes_per_sector")
+        spc = fs_meta.get("sectors_per_cluster")
+        csb = fs_meta.get("cluster_size_bytes")
+        tot_geom = fs_meta.get("total_bytes") or geom.get("total_bytes") or (int(total_b) if total_b > 0 else None)
+
+        bps_txt = f"{int(bps):,} bytes" if bps else "Unavailable"
+        if spc and csb:
+            spc_txt = f"{int(spc)} ({int(csb):,} bytes / {max(1, int(csb) // 1024)} KB)"
+        elif csb:
+            spc_txt = f"Unavailable ({int(csb):,} bytes/block)"
+        else:
+            spc_txt = "Unavailable"
+        sectors_txt = f"{int(tot_geom // bps):,}" if (bps and tot_geom) else "Unavailable"
+
         fs_rows = [
-            ("File System Signature", fs_name),
-            ("Bytes per Sector", "512 bytes"),
-            ("Sectors per Cluster", "8 (4,096 bytes / 4 KB)"),
-            ("Total Logical Sectors", f"{sectors:,}"),
-            ("MFT Zone Reserved", f"{max(128, int(total_b / (1024**3) * 1.2))} MB"),
-            ("Volume Integrity", "Healthy (Clean unmount)"),
-            ("4K Partition Alignment", "Aligned (Offset 1,048,576 bytes)"),
+            ("File System Signature", fs_meta.get("fs_type") or fs_name or "Unavailable"),
+            ("Bytes per Sector", bps_txt),
+            ("Sectors per Cluster", spc_txt),
+            ("Total Logical Sectors", sectors_txt),
+            ("Volume Integrity", fs_meta.get("filesystem_status") or "Unavailable"),
+            ("4K Partition Alignment", fs_meta.get("alignment_status") or "Unavailable"),
         ]
         for row_idx, (k, v) in enumerate(fs_rows):
             kl = QLabel(f"{k}:")
-            kl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
-            vl = QLabel(v)
-            vl.setStyleSheet("font-size: 12px; color: #0f172a; font-weight: 500; border: none;")
+            kl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; border: none;")
+            vl = QLabel(str(v))
+            vl.setStyleSheet(f"font-size: 12px; color: {t['text_primary']}; font-weight: 500; border: none;")
             t3_g.addWidget(kl, row_idx, 0)
             t3_g.addWidget(vl, row_idx, 1)
         t3_g.setColumnStretch(1, 1)
-        t3_g.setRowStretch(len(fs_rows) + 1, 1)
+        t3_v.addLayout(t3_g)
+
+        needs_elev = bool(fs_meta.get("elevation_required") or geom.get("elevation_required"))
+        if needs_elev or (not fs_meta.get("available") and not geom.get("available")):
+            reason = fs_meta.get("reason") or geom.get("reason") or "Kernel/raw superblock metadata unavailable."
+            elev_bar = QFrame()
+            elev_bar.setStyleSheet(
+                f"QFrame {{ background: {t['subtle_bg']}; border: 1px solid {t['border']}; border-radius: 5px; }}"
+            )
+            ebl = QHBoxLayout(elev_bar)
+            ebl.setContentsMargins(10, 6, 10, 6)
+            ebl.setSpacing(10)
+            rlbl = QLabel(reason)
+            rlbl.setWordWrap(True)
+            rlbl.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none;")
+            ebl.addWidget(rlbl, 1)
+            if not LinuxDiskEngine.is_admin():
+                self.retry_elev_btn = QPushButton("Retry with Elevated Access")
+                self.retry_elev_btn.setCursor(Qt.PointingHandCursor)
+                self.retry_elev_btn.setStyleSheet(
+                    f"QPushButton {{ background: {t['accent']}; color: #ffffff; border: none; "
+                    f"border-radius: 4px; font-size: 11px; font-weight: 600; padding: 5px 10px; }}"
+                )
+                self.retry_elev_btn.clicked.connect(self._retry_elevated)
+                ebl.addWidget(self.retry_elev_btn)
+            t3_v.addWidget(elev_bar)
+
+        t3_v.addStretch()
         self._stack.addWidget(t3)
 
         self.body.addWidget(self._stack, 1)
         self._refresh_tab_styles(0)
         self.set_button_labels("OK", None)
 
+    def _retry_elevated(self):
+        if not run_as_admin():
+            CustomMessageBox(
+                "Elevation Required",
+                "Could not relaunch automatically with elevated privileges. Please start DiskMan with sudo or root access.",
+                self,
+                warning=True,
+            ).exec_()
+
     def _switch_tab(self, idx: int):
         self._stack.setCurrentIndex(idx)
         self._refresh_tab_styles(idx)
 
     def _refresh_tab_styles(self, active: int):
+        t = self._tokens
         for i, btn in enumerate(self._tab_btns):
             btn.setChecked(i == active)
             if i == active:
                 btn.setStyleSheet(
-                    "QPushButton { background: transparent; border: none; border-bottom: 2px solid #1d74f5; "
-                    "color: #1d74f5; font-size: 13px; font-weight: 600; padding: 0 4px; }"
+                    f"QPushButton {{ background: transparent; border: none; border-bottom: 2px solid {t['accent']}; "
+                    f"color: {t['accent']}; font-size: 13px; font-weight: 600; padding: 0 4px; }}"
                 )
             else:
                 btn.setStyleSheet(
-                    "QPushButton { background: transparent; border: none; border-bottom: 2px solid transparent; "
-                    "color: #334155; font-size: 13px; font-weight: 500; padding: 0 4px; }"
-                    "QPushButton:hover { color: #1d74f5; }"
+                    f"QPushButton {{ background: transparent; border: none; border-bottom: 2px solid transparent; "
+                    f"color: {t['text_primary']}; font-size: 13px; font-weight: 500; padding: 0 4px; }}"
+                    f"QPushButton:hover {{ color: {t['accent']}; }}"
                 )
 
 
@@ -1026,12 +1136,13 @@ class DiskHealthDialog(DiskManStyledDialog):
                  performance_service=None, parent=None):
         super().__init__("DiskMan DiskHealth", "", parent, show_help=False,
                          menu_button=True, width=790)
-        self.setMinimumHeight(570)
+        self.setMinimumHeight(590)
+        t = self._tokens
         self._disks = disks or []
         self._perf_service = performance_service
 
         q_lbl = QLabel("Which disk do you care about?")
-        q_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #0f172a; border: none;")
+        q_lbl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {t['text_primary']}; border: none;")
         self.body.addWidget(q_lbl)
 
         top_row = QHBoxLayout()
@@ -1040,27 +1151,49 @@ class DiskHealthDialog(DiskManStyledDialog):
         for idx, d in enumerate(self._disks):
             self.disk_combo.addItem(f"Disk {idx} ({d.model} {d.size_gb:.1f} GB)", d.device)
         if not self._disks:
-            self.disk_combo.addItem("No physical disks detected", "")
+            self.disk_combo.addItem("No disks detected", "")
         self.disk_combo.currentIndexChanged.connect(self._refresh_disk_health)
         top_row.addWidget(self.disk_combo, 1)
 
         refresh_btn = QPushButton()
         refresh_btn.setFixedSize(34, 32)
         refresh_btn.setCursor(Qt.PointingHandCursor)
-        refresh_btn.setIcon(load_svg_icon("refresh", "#1d74f5", 16))
+        refresh_btn.setIcon(load_svg_icon("refresh", t["accent"], 16))
         refresh_btn.setStyleSheet(
-            "QPushButton { background: #e8f1fd; border: none; border-radius: 4px; } "
-            "QPushButton:hover { background: #d6e6fc; }"
+            f"QPushButton {{ background: {t['accent_soft']}; border: none; border-radius: 4px; }} "
+            f"QPushButton:hover {{ background: {t['hover_bg']}; }}"
         )
         refresh_btn.clicked.connect(self._refresh_disk_health)
         top_row.addWidget(refresh_btn)
         self.body.addLayout(top_row)
 
+        # Elevation / Unavailable notice banner (hidden when SMART hardware data is available)
+        self.telemetry_notice = QFrame()
+        self.telemetry_notice.setVisible(False)
+        self.telemetry_notice.setStyleSheet(
+            f"QFrame {{ background: {t['subtle_bg']}; border: 1px solid {t['border']}; border-radius: 5px; }}"
+        )
+        tnl = QHBoxLayout(self.telemetry_notice)
+        tnl.setContentsMargins(10, 6, 10, 6)
+        tnl.setSpacing(10)
+        self.notice_lbl = QLabel("")
+        self.notice_lbl.setWordWrap(True)
+        self.notice_lbl.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none; background: transparent;")
+        tnl.addWidget(self.notice_lbl, 1)
+        self.retry_elev_btn = QPushButton("Retry with Elevated Access")
+        self.retry_elev_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_elev_btn.setStyleSheet(
+            f"QPushButton {{ background: {t['accent']}; color: #ffffff; border: none; "
+            f"border-radius: 4px; font-size: 11px; font-weight: 600; padding: 5px 12px; }}"
+        )
+        self.retry_elev_btn.clicked.connect(self._retry_elevated)
+        tnl.addWidget(self.retry_elev_btn)
+        self.body.addWidget(self.telemetry_notice)
+
         # Main 2-column grid
         cols = QHBoxLayout()
         cols.setSpacing(14)
 
-        # Left column (~290px): 2 gauge cards + hardware attributes box
         left_col = QVBoxLayout()
         left_col.setSpacing(10)
 
@@ -1075,13 +1208,13 @@ class DiskHealthDialog(DiskManStyledDialog):
         st_txt = QVBoxLayout()
         st_txt.setSpacing(4)
         st_title = QLabel("Status")
-        st_title.setStyleSheet("font-size: 11px; color: #64748b; border: none; background: transparent;")
-        self.status_val_lbl = QLabel("Caution")
-        self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #ea580c; border: none; background: transparent;")
+        st_title.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none; background: transparent;")
+        self.status_val_lbl = QLabel("Unavailable")
+        self.status_val_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {t['text_secondary']}; border: none; background: transparent;")
         st_txt.addWidget(st_title)
         st_txt.addWidget(self.status_val_lbl)
         st_txt.addStretch()
-        self.status_gauge = RadialGaugeWidget("status", 0.52, "#ea580c")
+        self.status_gauge = RadialGaugeWidget("status", 0.50, "#64748b")
         scl.addLayout(st_txt, 1)
         scl.addWidget(self.status_gauge)
         gauges_row.addWidget(self.status_card)
@@ -1089,26 +1222,20 @@ class DiskHealthDialog(DiskManStyledDialog):
         self.temp_card = QFrame()
         self.temp_card.setFixedHeight(86)
         self.temp_card.setFixedWidth(142)
-        self.temp_card.setStyleSheet("""
-            QFrame {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f2f8ff, stop:1 #e4efff);
-                border-radius: 5px; border: none;
-            }
-        """)
         tcl = QHBoxLayout(self.temp_card)
         tcl.setContentsMargins(12, 8, 4, 8)
         tt_txt = QVBoxLayout()
         tt_txt.setSpacing(2)
         tt_title = QLabel("Temperature")
-        tt_title.setStyleSheet("font-size: 11px; color: #64748b; border: none; background: transparent;")
-        self.temp_val_lbl = QLabel("41°C")
-        self.temp_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #1d74f5; border: none; background: transparent;")
-        self.temp_sub_lbl = QLabel("Normal")
-        self.temp_sub_lbl.setStyleSheet("font-size: 11px; color: #0f172a; border: none; background: transparent;")
+        tt_title.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none; background: transparent;")
+        self.temp_val_lbl = QLabel("Unavailable")
+        self.temp_val_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {t['text_secondary']}; border: none; background: transparent;")
+        self.temp_sub_lbl = QLabel("Sensor unavailable")
+        self.temp_sub_lbl.setStyleSheet(f"font-size: 10px; color: {t['text_secondary']}; border: none; background: transparent;")
         tt_txt.addWidget(tt_title)
         tt_txt.addWidget(self.temp_val_lbl)
         tt_txt.addWidget(self.temp_sub_lbl)
-        self.temp_gauge = RadialGaugeWidget("temp", 0.48, "#1d74f5")
+        self.temp_gauge = RadialGaugeWidget("temp", 0.30, "#64748b")
         tcl.addLayout(tt_txt, 1)
         tcl.addWidget(self.temp_gauge)
         gauges_row.addWidget(self.temp_card)
@@ -1116,7 +1243,7 @@ class DiskHealthDialog(DiskManStyledDialog):
 
         self.meta_box = QFrame()
         self.meta_box.setFixedWidth(294)
-        self.meta_box.setStyleSheet("QFrame { background: #f4f6f9; border-radius: 5px; border: none; }")
+        self.meta_box.setStyleSheet(f"QFrame {{ background: {t['subtle_bg']}; border-radius: 5px; border: 1px solid {t['border']}; }}")
         self.meta_layout = QVBoxLayout(self.meta_box)
         self.meta_layout.setContentsMargins(12, 10, 12, 10)
         self.meta_layout.setSpacing(2)
@@ -1124,7 +1251,7 @@ class DiskHealthDialog(DiskManStyledDialog):
 
         cols.addLayout(left_col)
 
-        # Right column: S.M.A.R.T. table with colored status dots
+        # Right column: S.M.A.R.T. table
         self.smart_table = QTableWidget(0, 5)
         self.smart_table.setHorizontalHeaderLabels(["", "ID", "Attribute", "Current", "Threshold"])
         self.smart_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
@@ -1137,37 +1264,32 @@ class DiskHealthDialog(DiskManStyledDialog):
         self.smart_table.setAlternatingRowColors(True)
         self.smart_table.setShowGrid(False)
         self.smart_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.smart_table.setStyleSheet("""
-            QTableWidget {
-                background: #ffffff;
-                alternate-background-color: #f4f6f9;
-                border: none;
+        self.smart_table.setStyleSheet(f"""
+            QTableWidget {{
+                background: {t['card_bg']};
+                alternate-background-color: {t['subtle_bg']};
+                border: 1px solid {t['border']};
                 font-size: 12px;
-                color: #1e293b;
-            }
-            QHeaderView::section {
-                background: #eef2f7;
-                color: #64748b;
+                color: {t['text_primary']};
+            }}
+            QHeaderView::section {{
+                background: {t['header_bg']};
+                color: {t['text_secondary']};
                 font-size: 11px;
                 font-weight: 600;
                 border: none;
                 padding: 7px 6px;
-            }
+            }}
         """)
         cols.addWidget(self.smart_table, 1)
         self.body.addLayout(cols, 1)
 
-        # Footer left checkbox + autostart link
         alert_chk = QCheckBox("Display alert when disk problems are found.")
-        alert_chk.setChecked(True)
-        autostart_lbl = QLabel("<span style='color:#d97706;'>(Ask for autostart boot)</span>")
-        autostart_lbl.setStyleSheet("font-size: 11px; border: none;")
+        alert_chk.setChecked(bool(SettingsService().get("temp_warnings", True)))
         self.footer_left_slot.addWidget(alert_chk)
-        self.footer_left_slot.addWidget(autostart_lbl)
 
         self.set_button_labels("Done", None)
 
-        # Select initial disk if specified
         if initial_disk_device and self._disks:
             for i in range(self.disk_combo.count()):
                 if self.disk_combo.itemData(i) == initial_disk_device:
@@ -1175,100 +1297,145 @@ class DiskHealthDialog(DiskManStyledDialog):
                     break
         self._refresh_disk_health()
 
+    def _retry_elevated(self):
+        if not run_as_admin():
+            CustomMessageBox(
+                "Elevation Required",
+                "Could not restart with administrator/root privileges automatically. Run DiskMan with sudo or root access to unlock hardware S.M.A.R.T. sensors.",
+                self,
+                warning=True,
+            ).exec_()
+
     def _refresh_disk_health(self):
+        t = self._tokens
+        is_dark = t["mode"] == "dark"
         idx = max(0, self.disk_combo.currentIndex())
         disk = self._disks[idx] if idx < len(self._disks) else None
-        health = getattr(disk, "health_status", "Caution") if disk else "Caution"
-        temp = getattr(disk, "temperature_c", 41) if disk else 41
-        serial = getattr(disk, "serial_number", "S2W8RMHW") if disk else "S2W8RMHW"
-        iface = getattr(disk, "interface_type", "SATA/300") if disk else "SATA/300"
-        is_ssd = "SSD" in (getattr(disk, "disk_type", "") + getattr(disk, "model", ""))
 
-        is_caution = health != "Good"
-        if is_caution:
-            self.status_card.setStyleSheet("""
-                QFrame {
-                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #fff6f1, stop:1 #ffebe0);
-                    border-radius: 5px; border: none;
-                }
-            """)
-            self.status_val_lbl.setText(health)
-            self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #ea580c; border: none; background: transparent;")
-            self.status_gauge.accent = "#ea580c"
-            self.status_gauge.percent = 0.50
-        else:
-            self.status_card.setStyleSheet("""
-                QFrame {
-                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f0fdf4, stop:1 #dcfce7);
-                    border-radius: 5px; border: none;
-                }
-            """)
+        report = {}
+        if disk is not None:
+            if self._perf_service is not None:
+                try:
+                    report = self._perf_service.get_smart_report(disk.device) or {}
+                except Exception:
+                    report = {}
+            else:
+                probe_target = getattr(disk, "image_path", "") or getattr(disk, "device", "")
+                report = LinuxDiskEngine.probe_smart_and_temp(probe_target).to_dict()
+
+        health = report.get("health_status") or (getattr(disk, "health_status", None) if disk else None) or "Unavailable"
+        temp = report.get("temperature_c")
+        if temp is None and disk is not None:
+            temp = getattr(disk, "temperature_c", None)
+
+        serial = (getattr(disk, "serial_number", None) if disk else None) or report.get("serial") or "Unavailable"
+        iface = (getattr(disk, "interface_type", None) if disk else None) or report.get("interface") or "Unavailable"
+        is_ssd = "SSD" in ((getattr(disk, "disk_type", "") or "") + (getattr(disk, "model", "") or "")) if disk else False
+        smart_attrs = report.get("attributes") or []
+
+        if health == "Good":
+            bg = "#14532d" if is_dark else "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f0fdf4, stop:1 #dcfce7)"
+            self.status_card.setStyleSheet(f"QFrame {{ background: {bg}; border-radius: 5px; border: none; }}")
             self.status_val_lbl.setText("Good")
             self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #16a34a; border: none; background: transparent;")
             self.status_gauge.accent = "#16a34a"
             self.status_gauge.percent = 0.85
+        elif health in ("Caution", "Warning", "Critical"):
+            bg = "#7c2d12" if is_dark else "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #fff6f1, stop:1 #ffebe0)"
+            self.status_card.setStyleSheet(f"QFrame {{ background: {bg}; border-radius: 5px; border: none; }}")
+            self.status_val_lbl.setText(health)
+            self.status_val_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #ea580c; border: none; background: transparent;")
+            self.status_gauge.accent = "#ea580c"
+            self.status_gauge.percent = 0.45
+        else:
+            self.status_card.setStyleSheet(f"QFrame {{ background: {t['subtle_bg']}; border-radius: 5px; border: 1px solid {t['border']}; }}")
+            self.status_val_lbl.setText("Unavailable")
+            self.status_val_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {t['text_secondary']}; border: none; background: transparent;")
+            self.status_gauge.accent = "#64748b"
+            self.status_gauge.percent = 0.15
         self.status_gauge.update()
 
-        self.temp_val_lbl.setText(f"{temp}°C")
-        self.temp_sub_lbl.setText("Normal" if temp < 50 else "Warm")
-        self.temp_gauge.percent = min(0.9, max(0.15, temp / 70.0))
+        if temp is not None:
+            temp_bg = "#172554" if is_dark else "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f2f8ff, stop:1 #e4efff)"
+            self.temp_card.setStyleSheet(f"QFrame {{ background: {temp_bg}; border-radius: 5px; border: none; }}")
+            self.temp_val_lbl.setText(f"{temp}°C")
+            self.temp_val_lbl.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {t['accent']}; border: none; background: transparent;")
+            thresh = int(SettingsService().get("temp_threshold_c", 55) or 55)
+            self.temp_sub_lbl.setText("High" if temp >= thresh else ("Warm" if temp >= 45 else "Normal"))
+            self.temp_gauge.accent = t["accent"]
+            self.temp_gauge.percent = min(0.9, max(0.15, float(temp) / 70.0))
+        else:
+            self.temp_card.setStyleSheet(f"QFrame {{ background: {t['subtle_bg']}; border-radius: 5px; border: 1px solid {t['border']}; }}")
+            self.temp_val_lbl.setText("Unavailable")
+            self.temp_val_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {t['text_secondary']}; border: none; background: transparent;")
+            self.temp_sub_lbl.setText("Requires elevation" if report.get("elevation_required") else "Sensor unavailable")
+            self.temp_gauge.accent = "#64748b"
+            self.temp_gauge.percent = 0.15
         self.temp_gauge.update()
 
-        # Populate left metadata card from real telemetry & S.M.A.R.T. attributes
+        elev_req = bool(report.get("elevation_required"))
+        if not report.get("available") or temp is None or elev_req:
+            reason = report.get("reason") or "Hardware S.M.A.R.T. attributes or thermal sensors are unavailable in this environment."
+            self.notice_lbl.setText(reason)
+            self.retry_elev_btn.setVisible(not LinuxDiskEngine.is_admin())
+            self.telemetry_notice.setVisible(True)
+        else:
+            self.telemetry_notice.setVisible(False)
+
         while self.meta_layout.count():
             it = self.meta_layout.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
 
-        smart_attrs = []
-        if self._perf_service is not None and disk is not None:
-            try:
-                smart_attrs = self._perf_service.get_smart_data(disk.device) or []
-            except Exception:
-                smart_attrs = []
-
-        smart_by_id = {int(a.get("id", 0)): a for a in smart_attrs if isinstance(a, dict)}
-        power_hrs = smart_by_id.get(9, {}).get("raw", "0")
-        img_kb_raw = smart_by_id.get(12, {}).get("raw", "--")
-        host_writes = f"{int(img_kb_raw) / 1024.0:.1f} MB" if str(img_kb_raw).isdigit() and int(img_kb_raw) > 0 else "0 MB"
+        smart_by_id = {str(a.get("id", "")).upper(): a for a in smart_attrs if isinstance(a, dict)}
+        poh_entry = smart_by_id.get("9") or smart_by_id.get("09") or {}
+        power_hrs = str(poh_entry.get("raw")) if poh_entry.get("raw") is not None else "Unavailable"
         used_bytes = sum(int(p.get("used", 0) or 0) for p in (disk.partitions if disk else []))
-        used_str = format_capacity(used_bytes)
+        used_str = format_capacity(used_bytes) if disk else "Unavailable"
 
         meta_items = [
-            ("Power On Hours", str(power_hrs)),
-            ("Disk Capacity", f"{disk.size_gb:.2f} GB" if disk else "--"),
-            ("Storage Media", "NVMe / Flash SSD" if is_ssd else "SATA Storage"),
-            ("Image Footprint", host_writes),
+            ("Power On Hours", power_hrs),
+            ("Disk Capacity", f"{disk.size_gb:.2f} GB" if disk else "Unavailable"),
+            ("Storage Media", "NVMe / Flash SSD" if is_ssd else ("Disk Image / Loopback" if getattr(disk, "is_virtual", False) else "Block Storage")),
             ("Allocated Data", used_str),
-            ("Serial Number", serial),
-            ("Transfer Mode", iface),
+            ("Serial Number", serial or "Unavailable"),
+            ("Transfer Mode", iface or "Unavailable"),
         ]
         for k, v in meta_items:
             kl = QLabel(k)
             kl.setMinimumHeight(14)
-            kl.setStyleSheet("font-size: 10px; color: #64748b; border: none; background: transparent;")
+            kl.setStyleSheet(f"font-size: 10px; color: {t['text_secondary']}; border: none; background: transparent;")
             vl = QLabel(str(v))
             vl.setMinimumHeight(18)
-            vl.setStyleSheet("font-size: 11px; font-weight: 600; color: #0f172a; border: none; background: transparent; margin-bottom: 3px;")
+            vl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent; margin-bottom: 3px;")
             self.meta_layout.addWidget(kl)
             self.meta_layout.addWidget(vl)
         self.meta_layout.addStretch()
 
-        # Populate SMART table rows directly from live SMART service telemetry
         rows = []
         for a in smart_attrs:
-            aid = f"{int(a.get('id', 0)):02X}"
+            aid_raw = a.get("id", 0)
+            aid = f"{int(aid_raw):02X}" if str(aid_raw).isdigit() else str(aid_raw)
             name = str(a.get("name", "Attribute"))
-            cur = str(a.get("value", "100"))
-            raw = str(a.get("raw", "0"))
+            cur = str(a.get("value", "Unavailable"))
+            raw = str(a.get("raw", ""))
+            thr = str(a.get("threshold", "0"))
             warn = str(a.get("status", "OK")).lower() != "ok"
-            rows.append((aid, f"{name} (raw: {raw})", cur, "10", warn))
+            label_txt = f"{name} (raw: {raw})" if raw else name
+            rows.append((aid, label_txt, cur, thr, warn))
 
         if not rows:
-            rows = [
-                ("05", "Reallocated Sectors Count", "100", "36", is_caution),
-                ("C2", "Drive Temperature (°C)", str(max(1, 100 - temp)), "45", temp >= 55),
-            ]
+            self.smart_table.setRowCount(1)
+            dot_lbl = QLabel("!")
+            dot_lbl.setAlignment(Qt.AlignCenter)
+            dot_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: bold; border: none; background: transparent;")
+            self.smart_table.setCellWidget(0, 0, dot_lbl)
+            msg = "Elevated privileges required for S.M.A.R.T." if elev_req else "No hardware S.M.A.R.T. attributes reported"
+            for c, val in enumerate(("--", msg, "Unavailable", "Unavailable"), start=1):
+                item = QTableWidgetItem(val)
+                item.setForeground(QColor(t["text_secondary"]))
+                self.smart_table.setItem(0, c, item)
+            return
 
         self.smart_table.setRowCount(len(rows))
         for r, (attr_id, name, cur, thr, warn) in enumerate(rows):
@@ -1277,7 +1444,7 @@ class DiskHealthDialog(DiskManStyledDialog):
             dot_lbl.setStyleSheet(f"color: {'#f59e0b' if warn else '#16a34a'}; font-size: 11px; border: none; background: transparent;")
             self.smart_table.setCellWidget(r, 0, dot_lbl)
 
-            text_color = QColor("#d97706") if warn else QColor("#1e293b")
+            text_color = QColor("#d97706") if warn else QColor(t["text_primary"])
             for c, val in enumerate((attr_id, name, cur, thr), start=1):
                 item = QTableWidgetItem(val)
                 item.setForeground(text_color)
@@ -1622,14 +1789,29 @@ class _SurfaceScanWorker(QThread):
 
 
 class SurfaceTestDialog(DiskManStyledDialog):
-    """Frameless live sector-map Surface Test modal matching surface_dialog_aff1abc8.JPG."""
+    """Frameless live sector-map Surface Test modal backed by real sector counts & I/O."""
 
     def __init__(self, parent=None, target_name: str = "", total_bytes: float = 0, disk_id: str = None):
         title = f"Surface Test — {target_name}" if target_name else "Surface Test"
         super().__init__(title, "", parent, show_help=True, width=600)
+        t = self._tokens
 
-        self._disk_id = disk_id or target_name or "Disk0"
-        self._total_sectors = max(2048, int((total_bytes or 32698479411) / 512))
+        self._disk_id = disk_id or target_name or ""
+        resolved_bytes = float(total_bytes or 0.0)
+        if resolved_bytes <= 0 and self._disk_id:
+            store = DiskStateStore.get_instance()
+            disk_obj = store.get_disk(self._disk_id)
+            if disk_obj is not None:
+                raw_sz = disk_obj.get("size_bytes", 0) if isinstance(disk_obj, dict) else getattr(disk_obj, "size_bytes", 0)
+                resolved_bytes = float(raw_sz or 0)
+            if resolved_bytes <= 0:
+                img_path = store.get_image_path_for_disk(self._disk_id) or ""
+                geom = LinuxDiskEngine.query_block_geometry(img_path or self._disk_id)
+                if geom.get("total_bytes"):
+                    resolved_bytes = float(geom["total_bytes"])
+
+        self._total_sectors = int(resolved_bytes // 512) if resolved_bytes > 0 else 0
+        self._scan_mode = "quick" if SettingsService().get("fast_scan", True) else "full"
         self._progress = 0.0
         self._start_ts = time.perf_counter()
         self._scan_worker = None
@@ -1638,7 +1820,6 @@ class SurfaceTestDialog(DiskManStyledDialog):
         self.grid.set_progress(0.0)
         self.body.addWidget(self.grid)
 
-        # Live linear progress bar + step indicator
         prog_row = QHBoxLayout()
         prog_row.setSpacing(10)
         self.progress_bar = QProgressBar()
@@ -1646,13 +1827,13 @@ class SurfaceTestDialog(DiskManStyledDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedHeight(9)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar { background: #e2e8f0; border-radius: 4px; border: none; }
-            QProgressBar::chunk { background: #1d74f5; border-radius: 4px; }
+        self.progress_bar.setStyleSheet(f"""
+            QProgressBar {{ background: {t['progress_track']}; border-radius: 4px; border: none; }}
+            QProgressBar::chunk {{ background: {t['accent']}; border-radius: 4px; }}
         """)
         prog_row.addWidget(self.progress_bar, 1)
         self.step_lbl = QLabel("Scanning surface sectors...")
-        self.step_lbl.setStyleSheet("font-size: 11px; color: #1d74f5; font-weight: 600; border: none;")
+        self.step_lbl.setStyleSheet(f"font-size: 11px; color: {t['accent']}; font-weight: 600; border: none;")
         prog_row.addWidget(self.step_lbl)
         self.body.addLayout(prog_row)
 
@@ -1660,10 +1841,11 @@ class SurfaceTestDialog(DiskManStyledDialog):
         stats_grid.setHorizontalSpacing(22)
         stats_grid.setVerticalSpacing(5)
         self._stat_vals = {}
+        total_sec_txt = f"{self._total_sectors:,}" if self._total_sectors > 0 else "Unavailable"
         rows = [
             ("Progress:", "0.00 %"),
-            ("Current sectors:", "0"),
-            ("Total sectors:", f"{self._total_sectors:,}"),
+            ("Current sectors:", "0" if self._total_sectors > 0 else "Unavailable"),
+            ("Total sectors:", total_sec_txt),
             ("Bad sectors:", "0"),
             ("Elapsed time:", "00:00:00"),
             ("Remaining time:", "Calculating..."),
@@ -1671,9 +1853,9 @@ class SurfaceTestDialog(DiskManStyledDialog):
         ]
         for idx, (k, v) in enumerate(rows):
             kl = QLabel(k)
-            kl.setStyleSheet("font-size: 12px; color: #334155; border: none;")
+            kl.setStyleSheet(f"font-size: 12px; color: {t['text_primary']}; border: none;")
             vl = QLabel(v)
-            vl.setStyleSheet("font-size: 12px; color: #475569; border: none;")
+            vl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; border: none;")
             stats_grid.addWidget(kl, idx, 0)
             stats_grid.addWidget(vl, idx, 1)
             self._stat_vals[k] = vl
@@ -1681,19 +1863,11 @@ class SurfaceTestDialog(DiskManStyledDialog):
         self.body.addLayout(stats_grid)
 
         self.set_button_labels("Queue Full Scan", "Cancel")
-        self.primary_btn.setStyleSheet("""
-            QPushButton {
-                background: #1d74f5; color: #ffffff; border: none;
-                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 16px;
-            }
-            QPushButton:hover { background: #1663d6; }
-        """)
-
         self._start_live_scan()
 
     def _start_live_scan(self):
         self._start_ts = time.perf_counter()
-        self._scan_worker = _SurfaceScanWorker(self._disk_id, scan_type="quick")
+        self._scan_worker = _SurfaceScanWorker(self._disk_id, scan_type=self._scan_mode)
         self._scan_worker.progressUpdated.connect(self._on_scan_progress)
         self._scan_worker.finished.connect(self._on_scan_finished)
         self._scan_worker.start()
@@ -1707,7 +1881,6 @@ class SurfaceTestDialog(DiskManStyledDialog):
             self.step_lbl.setText(step)
 
         elapsed = max(0.05, time.perf_counter() - self._start_ts)
-        cur_sec = int(self._total_sectors * self._progress)
         eh, er = divmod(int(elapsed), 3600)
         em, es = divmod(er, 60)
         rem_sec = int(elapsed * (1.0 - self._progress) / max(0.01, self._progress)) if self._progress > 0.02 else 0
@@ -1715,7 +1888,11 @@ class SurfaceTestDialog(DiskManStyledDialog):
         rm, rs = divmod(rr, 60)
 
         self._stat_vals["Progress:"].setText(f"{self._progress * 100:.2f} %")
-        self._stat_vals["Current sectors:"].setText(f"{cur_sec:,}")
+        if self._total_sectors > 0:
+            cur_sec = int(self._total_sectors * self._progress)
+            self._stat_vals["Current sectors:"].setText(f"{cur_sec:,}")
+        else:
+            self._stat_vals["Current sectors:"].setText("Unavailable")
         self._stat_vals["Elapsed time:"].setText(f"{eh:02d}:{em:02d}:{es:02d}")
         self._stat_vals["Remaining time:"].setText(f"{rh:02d}:{rm:02d}:{rs:02d}")
 
@@ -1724,15 +1901,19 @@ class SurfaceTestDialog(DiskManStyledDialog):
         bad = int(data.get("bad_sectors", 0))
         verified_b = int(data.get("bytes_verified", 0))
         elapsed = max(0.05, float(data.get("elapsed_sec", time.perf_counter() - self._start_ts)))
-        mb_min = ((verified_b / (1024 * 1024)) / elapsed) * 60.0 if verified_b > 0 else 4200.0
+        speed_txt = (
+            f"{((verified_b / (1024 * 1024)) / elapsed) * 60.0:.2f} (MB/Min)"
+            if verified_b > 0
+            else "Unavailable"
+        )
         self.grid.set_progress(1.0)
         self.progress_bar.setValue(100)
         self.step_lbl.setText(f"Completed — {bad} bad sector(s) found")
         self._stat_vals["Progress:"].setText("100.00 %")
-        self._stat_vals["Current sectors:"].setText(f"{self._total_sectors:,}")
+        self._stat_vals["Current sectors:"].setText(f"{self._total_sectors:,}" if self._total_sectors > 0 else "Unavailable")
         self._stat_vals["Bad sectors:"].setText(str(bad))
         self._stat_vals["Remaining time:"].setText("00:00:00")
-        self._stat_vals["Speed:"].setText(f"{mb_min:.2f} (MB/Min)")
+        self._stat_vals["Speed:"].setText(speed_txt)
 
     def _stop_worker(self):
         if self._scan_worker is not None and self._scan_worker.isRunning():
@@ -1769,6 +1950,10 @@ class FormatDialog(DiskManStyledDialog):
         self._add_label("File system")
         self.fs_combo = QComboBox()
         self.fs_combo.addItems(["NTFS", "FAT32", "EXFAT", "EXT4"])
+        default_fs = str(SettingsService().get("filesystem_default", "EXT4")).upper()
+        idx = self.fs_combo.findText(default_fs, Qt.MatchFixedString)
+        if idx >= 0:
+            self.fs_combo.setCurrentIndex(idx)
         self.body.addWidget(self.fs_combo)
 
         self.quick_checkbox = QCheckBox("Perform a quick format")
@@ -1915,9 +2100,14 @@ class WipePartitionDialog(DiskManStyledDialog):
         self._add_label("Wipe method")
         self.method_combo = QComboBox()
         self.method_combo.addItems(["Zero fill (1 pass)", "DoD 5220.22-M (3 pass)", "Gutmann (35 pass)", "Random data"])
+        svc = SettingsService()
+        default_wipe = str(svc.get("default_wipe_method", "Zero fill (1 pass)"))
+        idx = self.method_combo.findText(default_wipe, Qt.MatchFixedString)
+        if idx >= 0:
+            self.method_combo.setCurrentIndex(idx)
         self.body.addWidget(self.method_combo)
         self.verify = QCheckBox("Verify zeroed sectors after wipe")
-        self.verify.setChecked(True)
+        self.verify.setChecked(bool(svc.get("verify_after_wipe", True)))
         self.body.addWidget(self.verify)
 
     def get_values(self):
@@ -2013,9 +2203,14 @@ class WipeDiskDialog(DiskManStyledDialog):
         self._add_label("Wipe method")
         self.method_combo = QComboBox()
         self.method_combo.addItems(["Zero fill (1 pass)", "DoD 5220.22-M (3 pass)", "Gutmann (35 pass)", "Random data"])
+        svc = SettingsService()
+        default_wipe = str(svc.get("default_wipe_method", "Zero fill (1 pass)"))
+        idx = self.method_combo.findText(default_wipe, Qt.MatchFixedString)
+        if idx >= 0:
+            self.method_combo.setCurrentIndex(idx)
         self.body.addWidget(self.method_combo)
         self.verify = QCheckBox("Verify after wipe")
-        self.verify.setChecked(True)
+        self.verify.setChecked(bool(svc.get("verify_after_wipe", True)))
         self.body.addWidget(self.verify)
 
     def get_values(self):
@@ -2076,6 +2271,10 @@ class CreatePartitionDialog(DiskManStyledDialog):
         grid.addWidget(QLabel("File system:"), 1, 0)
         self.fs_combo = QComboBox()
         self.fs_combo.addItems(["NTFS", "EXT4", "FAT32", "EXFAT"])
+        default_fs = str(SettingsService().get("filesystem_default", "EXT4")).upper()
+        idx = self.fs_combo.findText(default_fs, Qt.MatchFixedString)
+        if idx >= 0:
+            self.fs_combo.setCurrentIndex(idx)
         grid.addWidget(self.fs_combo, 1, 1)
 
         grid.addWidget(QLabel("Drive letter:"), 1, 2)
@@ -2111,7 +2310,11 @@ class ChangeClusterSizeDialog(DiskManStyledDialog):
         self._fs_type = fs_type or "NTFS"
         self._add_label("New cluster size")
         self.cluster_combo = QComboBox()
-        self.cluster_combo.addItems(["4 KB (Default)", "8 KB", "16 KB", "32 KB", "64 KB"])
+        self.cluster_combo.addItems(["4 KB (Recommended)", "8 KB", "16 KB", "32 KB", "64 KB"])
+        default_cs = str(SettingsService().get("cluster_size", "4 KB (Recommended)"))
+        idx = self.cluster_combo.findText(default_cs, Qt.MatchFixedString)
+        if idx >= 0:
+            self.cluster_combo.setCurrentIndex(idx)
         self.body.addWidget(self.cluster_combo)
         self._add_hint("Larger clusters boost large-file sequential speed; 4 KB maximizes space efficiency.")
 
@@ -2137,9 +2340,10 @@ class ExplorePartitionDialog(DiskManStyledDialog):
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.setMinimumHeight(230)
-        table.setStyleSheet("""
-            QTableWidget { border: 1px solid #e2e8f0; border-radius: 5px; font-size: 12px; background: white; }
-            QHeaderView::section { background: #f1f5f9; border: none; padding: 7px; font-weight: bold; color: #475569; font-size: 11px; }
+        t = self._tokens
+        table.setStyleSheet(f"""
+            QTableWidget {{ border: 1px solid {t['border']}; border-radius: 5px; font-size: 12px; background: {t['card_bg']}; color: {t['text_primary']}; }}
+            QHeaderView::section {{ background: {t['header_bg']}; border: none; padding: 7px; font-weight: bold; color: {t['text_secondary']}; font-size: 11px; }}
         """)
 
         entries = []
@@ -2284,20 +2488,21 @@ class ToolkitExecutionDialog(DiskManStyledDialog):
             self.extra_input.setPlaceholderText("~/.DiskMan/backups/backup_<partition>.tar.gz")
             self.body.addWidget(self.extra_input)
 
+        t = self._tokens
         # Real-time progress panel
         prog_card = QFrame()
-        prog_card.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }")
+        prog_card.setStyleSheet(f"QFrame {{ background: {t['subtle_bg']}; border: 1px solid {t['border']}; border-radius: 6px; }}")
         pl = QVBoxLayout(prog_card)
         pl.setContentsMargins(14, 12, 14, 12)
         pl.setSpacing(6)
 
         hdr = QHBoxLayout()
         self.step_lbl = QLabel("Ready to execute")
-        self.step_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #1e293b; border: none; background: transparent;")
+        self.step_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;")
         self.pct_lbl = QLabel("0%")
         self.pct_lbl.setMinimumWidth(48)
         self.pct_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.pct_lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #2d7fea; border: none; background: transparent;")
+        self.pct_lbl.setStyleSheet(f"font-size: 12px; font-weight: bold; color: {t['accent']}; border: none; background: transparent;")
         hdr.addWidget(self.step_lbl, 1)
         hdr.addWidget(self.pct_lbl)
         pl.addLayout(hdr)
@@ -2307,9 +2512,9 @@ class ToolkitExecutionDialog(DiskManStyledDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedHeight(10)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar { background: #e2e8f0; border-radius: 5px; border: none; }
-            QProgressBar::chunk { background: #2d7fea; border-radius: 5px; }
+        self.progress_bar.setStyleSheet(f"""
+            QProgressBar {{ background: {t['progress_track']}; border-radius: 5px; border: none; }}
+            QProgressBar::chunk {{ background: {t['accent']}; border-radius: 5px; }}
         """)
         pl.addWidget(self.progress_bar)
         self.body.addWidget(prog_card)
@@ -2320,16 +2525,16 @@ class ToolkitExecutionDialog(DiskManStyledDialog):
         self.result_table.verticalHeader().setVisible(False)
         self.result_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.result_table.setMinimumHeight(140)
-        self.result_table.setStyleSheet("""
-            QTableWidget { border: 1px solid #e2e8f0; border-radius: 5px; font-size: 11px; background: white; }
-            QHeaderView::section { background: #f1f5f9; border: none; padding: 6px; font-weight: bold; color: #475569; }
+        self.result_table.setStyleSheet(f"""
+            QTableWidget {{ border: 1px solid {t['border']}; border-radius: 5px; font-size: 11px; background: {t['card_bg']}; color: {t['text_primary']}; }}
+            QHeaderView::section {{ background: {t['header_bg']}; border: none; padding: 6px; font-weight: bold; color: {t['text_secondary']}; }}
         """)
         self.result_table.setVisible(False)
         self.body.addWidget(self.result_table)
 
         self.result_msg = QLabel("")
         self.result_msg.setWordWrap(True)
-        self.result_msg.setStyleSheet("font-size: 12px; color: #334155; border: none;")
+        self.result_msg.setStyleSheet(f"font-size: 12px; color: {t['text_primary']}; border: none;")
         self.body.addWidget(self.result_msg)
 
         # Replace default primary click so Run Tool doesn't immediately close dialog

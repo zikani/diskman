@@ -6,15 +6,17 @@ except ImportError:
         WMI = None
     wmi = _MissingWMI()
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 import os
 import platform
 import time
 import logging
 
 from core.disk_store import DiskStateStore
+from core.linux_disk_engine import LinuxDiskEngine
 
 logger = logging.getLogger(__name__)
+
 
 @dataclass
 class DiskInfo:
@@ -26,19 +28,26 @@ class DiskInfo:
     disk_type: str = "Unknown"
     status: str = "Unknown"
     interface_type: str = "Unknown"
-    serial_number: str = "Unknown"
+    serial_number: str = "Unavailable"
     model: str = "Unknown"
     partitions_count: int = 0
     partition_table: str = "GPT"
     layout_type: str = "Basic"
-    health_status: str = "Good"
-    temperature_c: int = 38
+    health_status: str = "Unavailable"
+    temperature_c: Optional[int] = None
+    elevation_required: bool = False
+    telemetry_available: bool = False
+    telemetry_reason: str = ""
+    is_physical: bool = False
+    is_virtual: bool = False
+    is_host_protected: bool = False
+    image_path: str = ""
 
     @property
     def size_gb(self) -> float:
         """Return size in GB"""
         return self.size_bytes / (1024 ** 3)
-    
+
     @property
     def size_formatted(self) -> str:
         """Return formatted size string"""
@@ -49,9 +58,10 @@ class DiskInfo:
             temp_size /= 1024.0
         return f"{temp_size:.2f} PB"
 
+
 class DiskManager:
     """Class to manage disk operations and information"""
-    
+
     def __init__(self):
         self.wmi = None
         self._virtual_disks: List[DiskInfo] = []
@@ -67,9 +77,15 @@ class DiskManager:
         d_dict = DiskStateStore.get_instance().attach_virtual_disk(name, size_gb, pt_table)
         return self._dict_to_disk_info(d_dict)
 
+    def detach_virtual_disk(self, disk_id: str, delete_image: bool = False) -> Tuple[bool, str]:
+        """Detach an attached virtual VHDX disk."""
+        return DiskStateStore.get_instance().detach_virtual_disk(disk_id, delete_image=delete_image)
+
     @staticmethod
     def _dict_to_disk_info(d: dict) -> DiskInfo:
         parts = d.get("partitions", [])
+        raw_temp = d.get("temperature_c")
+        temp_val = int(raw_temp) if raw_temp is not None else None
         return DiskInfo(
             device=d["device"],
             name=d.get("name", d["device"]),
@@ -78,13 +94,20 @@ class DiskManager:
             disk_type=d.get("disk_type", "SSD"),
             status=d.get("status", "Healthy"),
             interface_type=d.get("interface_type", "Unknown"),
-            serial_number=d.get("serial_number", "Unknown"),
+            serial_number=d.get("serial_number", "Unavailable"),
             model=d.get("model", "Unknown"),
             partitions_count=len(parts),
             partition_table=d.get("partition_table", "GPT"),
             layout_type=d.get("layout_type", "Basic"),
-            health_status=d.get("health_status", "Good"),
-            temperature_c=int(d.get("temperature_c", 36)),
+            health_status=d.get("health_status", "Unavailable"),
+            temperature_c=temp_val,
+            elevation_required=bool(d.get("elevation_required", False)),
+            telemetry_available=bool(d.get("telemetry_available", False)),
+            telemetry_reason=str(d.get("telemetry_reason", "")),
+            is_physical=bool(d.get("is_physical", False)),
+            is_virtual=bool(d.get("is_virtual", False)),
+            is_host_protected=bool(d.get("is_host_protected", False)),
+            image_path=str(d.get("image_path", "")),
         )
 
     def get_physical_disks(self) -> List[DiskInfo]:
@@ -287,50 +310,39 @@ class DiskManager:
         return self.get_physical_disks()
 
     def _measure_real_io_baseline(self, device_id: str) -> dict:
-        """Measure actual sequential/4K storage speed on the target disk image or host path."""
+        """Measure actual sequential/4K storage speed on target disk image or host path."""
         cache = getattr(self, "_io_cache", {})
         now = time.time()
         if device_id in cache and (now - cache[device_id]["ts"]) < 6.0:
             return dict(cache[device_id]["metrics"])
 
         store = DiskStateStore.get_instance()
-        target_path = store.get_image_path_for_disk(device_id)
-        probe_dir = os.path.dirname(target_path) if (target_path and os.path.exists(target_path)) else "/tmp"
-        probe_file = os.path.join(probe_dir, ".diskman_io_probe.tmp")
-        chunk = b"\x55" * (2 * 1024 * 1024)  # 2 MB probe block
+        target_path = store.get_image_path_for_disk(device_id) or "/"
+        bench = LinuxDiskEngine.run_real_benchmark(target_path, sample_mb=2)
+        if not bench.get("available"):
+            return {
+                "read_bytes_sec": 0,
+                "write_bytes_sec": 0,
+                "reads_sec": 0,
+                "writes_sec": 0,
+                "avg_disk_sec_transfer": 0.0,
+                "avg_disk_queue_length": 0.0,
+                "percent_disk_time": 0.0,
+                "available": False,
+                "reason": bench.get("reason", "I/O benchmark unavailable"),
+            }
 
-        t0 = time.perf_counter()
-        try:
-            with open(probe_file, "wb") as f:
-                f.write(chunk)
-                f.flush()
-                os.fsync(f.fileno())
-            t_write = max(0.001, time.perf_counter() - t0)
-
-            t1 = time.perf_counter()
-            with open(probe_file, "rb") as f:
-                _ = f.read()
-            t_read = max(0.0005, time.perf_counter() - t1)
-        except Exception:
-            t_write = 0.015
-            t_read = 0.005
-        finally:
-            try:
-                if os.path.exists(probe_file):
-                    os.remove(probe_file)
-            except Exception:
-                pass
-
-        read_bps = int(len(chunk) / t_read)
-        write_bps = int(len(chunk) / t_write)
         metrics = {
-            "read_bytes_sec": read_bps,
-            "write_bytes_sec": write_bps,
-            "reads_sec": int(max(120, min(95000, read_bps / 4096))),
-            "writes_sec": int(max(80, min(65000, write_bps / 4096))),
-            "avg_disk_sec_transfer": round(min(25.0, max(0.08, (t_read + t_write) * 15.0)), 2),
-            "avg_disk_queue_length": round(min(4.0, max(0.1, (t_write / 0.02))), 1),
-            "percent_disk_time": round(min(100.0, max(1.0, (t_write + t_read) * 200.0)), 1),
+            "read_bytes_sec": int((bench["seq_read_mb_s"] or 0.0) * 1024 * 1024),
+            "write_bytes_sec": int((bench["seq_write_mb_s"] or 0.0) * 1024 * 1024),
+            "reads_sec": int(bench["iops_read"] or 0),
+            "writes_sec": int(bench["iops_write"] or 0),
+            "avg_disk_sec_transfer": float(bench["avg_latency_ms"] or 0.0),
+            "avg_disk_queue_length": 0.0,
+            "percent_disk_time": 0.0,
+            "rand_4k_read_mb_s": float(bench["rand_4k_read_mb_s"] or 0.0),
+            "rand_4k_write_mb_s": float(bench["rand_4k_write_mb_s"] or 0.0),
+            "available": True,
         }
         cache[device_id] = {"ts": now, "metrics": metrics}
         self._io_cache = cache
@@ -359,24 +371,18 @@ class DiskManager:
                                 'write_bytes_sec': int(w_bytes / dt),
                                 'reads_sec': int(r_cnt / dt),
                                 'writes_sec': int(w_cnt / dt),
-                                'avg_disk_sec_transfer': round(max(0.2, dt * 1000.0 / max(1, r_cnt + w_cnt)), 2),
+                                'avg_disk_sec_transfer': round(max(0.1, dt * 1000.0 / max(1, r_cnt + w_cnt)), 2),
                                 'avg_disk_queue_length': round(min(8.0, (r_cnt + w_cnt) / max(1.0, dt * 50.0)), 1),
                                 'percent_disk_time': min(100.0, (r_cnt + w_cnt) / 10.0),
                             }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("psutil disk_io_counters skipped: %s", exc)
             return self._measure_real_io_baseline(device_id)
 
         try:
-            # device_id is e.g. "\\\\.\\PHYSICALDRIVE0"
-            # WMI Win32_PerfFormattedData_PerfDisk_PhysicalDisk uses "0 C: D:" format or just "0"
             drive_num = device_id.split('PHYSICALDRIVE')[-1]
-            
-            # Find the counter for this physical drive
-            # The Name property in PhysicalDisk counters usually starts with the drive number
             perf_data = self.wmi.Win32_PerfFormattedData_PerfDisk_PhysicalDisk(Name=f"{drive_num}")
             if not perf_data:
-                # Try fallback: sometimes it's "0 C:" etc.
                 perf_data = self.wmi.Win32_PerfFormattedData_PerfDisk_PhysicalDisk()
                 perf_data = [p for p in perf_data if p.Name.startswith(f"{drive_num} ")]
 
@@ -387,15 +393,13 @@ class DiskManager:
                     'write_bytes_sec': int(p.DiskWriteBytesPerSec or 0),
                     'reads_sec': int(p.DiskReadsPerSec or 0),
                     'writes_sec': int(p.DiskWritesPerSec or 0),
-                    'avg_disk_sec_transfer': float(p.AvgDiskSecPerTransfer or 0) * 1000, # ms
+                    'avg_disk_sec_transfer': float(p.AvgDiskSecPerTransfer or 0) * 1000,
                     'avg_disk_queue_length': float(p.AvgDiskQueueLength or 0),
                     'percent_disk_time': float(p.PercentDiskTime or 0)
                 }
         except Exception as e:
-            # Check for specific WMI COM errors
             error_str = str(e)
             if "0x80041003" in error_str or "-2147217405" in error_str:
-                # Log once per drive to avoid spamming the logs
                 if not hasattr(self, '_perf_error_logged'):
                     self._perf_error_logged = {}
                 if device_id not in self._perf_error_logged:
@@ -406,29 +410,53 @@ class DiskManager:
                     self._perf_error_logged[device_id] = True
             else:
                 logger.debug("Error getting disk performance for %s: %s", device_id, e)
-        
+
         return {
-            'read_bytes_sec': 0, 'write_bytes_sec': 0, 
-            'reads_sec': 0, 'writes_sec': 0, 
+            'read_bytes_sec': 0, 'write_bytes_sec': 0,
+            'reads_sec': 0, 'writes_sec': 0,
             'avg_disk_sec_transfer': 0, 'avg_disk_queue_length': 0,
             'percent_disk_time': 0
         }
 
-    def get_smart_data(self, device_id: str) -> List[dict]:
-        """Retrieve S.M.A.R.T. attributes via WMI or kernel thermal/image storage checks."""
+    def get_smart_report(self, device_id: str) -> Dict:
+        """Probe hardware S.M.A.R.T. & temperature report cleanly without fake fallbacks."""
         if self.wmi is None:
-            temp = DiskStateStore._read_hwmon_temp() or 37
-            img_path = DiskStateStore.get_instance().get_image_path_for_disk(device_id)
-            written_kb = int(os.path.getsize(img_path) / 1024) if (img_path and os.path.exists(img_path)) else 0
-            return [
-                {'id': 1, 'name': 'Raw Read Error Rate', 'value': '100', 'raw': '0', 'status': 'OK'},
-                {'id': 5, 'name': 'Reallocated Sectors Count', 'value': '100', 'raw': '0', 'status': 'OK'},
-                {'id': 9, 'name': 'Power-On Hours', 'value': '99', 'raw': str(max(1, int(time.monotonic() // 60))), 'status': 'OK'},
-                {'id': 12, 'name': 'Storage Image Size (KB)', 'value': '100', 'raw': str(written_kb), 'status': 'OK'},
-                {'id': 194, 'name': 'Temperature Celsius', 'value': str(max(1, 100 - temp)), 'raw': str(temp), 'status': 'OK'},
-                {'id': 197, 'name': 'Current Pending Sector', 'value': '100', 'raw': '0', 'status': 'OK'},
-            ]
+            store = DiskStateStore.get_instance()
+            all_disks = store.get_all_non_wmi_disks()
+            d_match = next((d for d in all_disks if d.get("device") == device_id or d.get("name") == device_id), None)
+            dev_node = device_id if str(device_id).startswith("/dev/") else (d_match.get("image_path", "") if d_match and str(d_match.get("image_path", "")).startswith("/dev/") else "")
+            img_path = d_match.get("image_path", "") if d_match else ""
+            model = d_match.get("model", "") if d_match else ""
+            probe = LinuxDiskEngine.probe_smart_and_temp(dev_node, image_path=img_path, model=model)
+            return probe.to_dict()
 
+        attrs = self._get_wmi_smart_attributes(device_id)
+        temp = None
+        for a in attrs:
+            if a.get("id") == 194:
+                try:
+                    temp = int(a["raw"])
+                except (ValueError, TypeError):
+                    pass
+        return {
+            "available": bool(attrs),
+            "elevation_required": not attrs and not LinuxDiskEngine.is_admin(),
+            "reason": "" if attrs else "S.M.A.R.T. registers unavailable or require Administrator privileges.",
+            "temperature_c": temp,
+            "attributes": attrs,
+            "health_status": "Good" if attrs else "Unavailable",
+            "source": "wmi" if attrs else "unavailable",
+            "serial": "Unavailable",
+            "interface": "Unavailable",
+        }
+
+    def get_smart_data(self, device_id: str) -> List[dict]:
+        """Retrieve S.M.A.R.T. attributes via real probe (empty when unavailable)."""
+        if self.wmi is None:
+            return self.get_smart_report(device_id).get("attributes", [])
+        return self._get_wmi_smart_attributes(device_id)
+
+    def _get_wmi_smart_attributes(self, device_id: str) -> List[dict]:
         smart_attributes = []
         drive_num = device_id.split('PHYSICALDRIVE')[-1]
         

@@ -45,6 +45,11 @@ class FormatPartitionOperation(BaseOperation):
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
 
+            store = DiskStateStore.get_instance()
+            is_prot, prot_msg = store.is_protected_target("", self.partition_id)
+            if not safe_mode and is_prot:
+                raise PermissionError(prot_msg)
+
             if not safe_mode and platform.system() == 'Windows':
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real format operation")
@@ -61,16 +66,19 @@ class FormatPartitionOperation(BaseOperation):
                 if cancelled := self._run_step(0.35, f"Running: {' '.join(cmd)}"):
                     return cancelled
                 process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                stdout, stderr = process.communicate(input="\nY\n")
+                try:
+                    stdout, stderr = process.communicate(input="\nY\n", timeout=120)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise TimeoutError("Windows format command timed out after 120 seconds")
                 if process.returncode != 0:
                     raise RuntimeError(f"Format failed: {stderr or stdout}")
             else:
-                # Cross-platform staging & real image metadata format with visible multi-step progress
+                from ...linux_disk_engine import LinuxDiskEngine
                 step_delay = 0.07 if self.quick_format else 0.14
                 if cancelled := self._run_step(0.22, f"Clearing existing file allocation tables on {self.partition_id}...", step_delay):
                     return cancelled
 
-                store = DiskStateStore.get_instance()
                 disk, _, part = store._find_disk_and_partition("", self.partition_id)
                 if (not safe_mode) and part is not None:
                     mp = part.get("mount_point")
@@ -79,25 +87,19 @@ class FormatPartitionOperation(BaseOperation):
                             fp = os.path.join(mp, fn)
                             try:
                                 shutil.rmtree(fp) if os.path.isdir(fp) else os.remove(fp)
-                            except Exception:
-                                pass
+                            except OSError as exc:
+                                logger.debug("Could not clear %s: %s", fp, exc)
 
                 if cancelled := self._run_step(0.45, f"Writing {self.fs_type.value.upper()} filesystem structures...", step_delay):
                     return cancelled
 
-                if (not safe_mode) and self.fs_type == FileSystem.EXT4 and shutil.which("mkfs.ext4") and disk and disk.get("image_path"):
-                    probe_img = f"{disk['image_path']}.fmt.tmp"
-                    try:
-                        with open(probe_img, "wb") as pf:
-                            pf.truncate(4 * 1024 * 1024)
-                        cmd = ["mkfs.ext4", "-F", "-q"]
-                        if self.label:
-                            cmd.extend(["-L", self.label[:16]])
-                        cmd.append(probe_img)
-                        subprocess.run(cmd, capture_output=True, timeout=5, check=False)
-                    finally:
-                        if os.path.exists(probe_img):
-                            os.remove(probe_img)
+                if (not safe_mode) and disk and part and disk.get("image_path") and not LinuxDiskEngine.is_physical_block_device(disk["image_path"]):
+                    offset_b = store.get_partition_offset_bytes(disk, self.partition_id)
+                    size_b = int(part.get("total", 16 * 1024 * 1024))
+                    c_sz = self.cluster_size if self.cluster_size > 0 else int(part.get("cluster_size") or 4096)
+                    LinuxDiskEngine.format_partition_slice(
+                        disk["image_path"], offset_b, size_b, self.fs_type.value, label=self.label, cluster_size=c_sz
+                    )
 
                 if cancelled := self._run_step(0.68, f"Initializing journal & allocation bitmap ({self.fs_type.value.upper()})...", step_delay):
                     return cancelled

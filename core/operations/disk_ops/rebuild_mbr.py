@@ -25,14 +25,28 @@ class RebuildMBROperation(BaseOperation):
             if cancelled := self._run_step(0.45, "Backing up existing MBR entries...", 0.07):
                 return cancelled
 
+            store = DiskStateStore.get_instance()
+            disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
             if (not safe_mode) and img_path and os.path.isfile(img_path):
-                with open(img_path, "r+b") as wf:
-                    wf.seek(0)
-                    # Standard clean MBR bootstrap signature header + 0x55AA trailer
-                    wf.write(b"DISKMAN-MBR-v1\x00\x00")
-                    wf.seek(510)
-                    wf.write(b"\x55\xAA")
-                    wf.flush()
+                from ...linux_disk_engine import LinuxDiskEngine
+                pt_specs = []
+                total_sz = os.path.getsize(img_path)
+                if disk:
+                    total_sz = int(disk.get("size_bytes", total_sz))
+                    pt_specs = [
+                        {
+                            "fs": p.get("file_system", "NTFS"),
+                            "size_gb": float(p.get("total", 0)) / (1024 ** 3),
+                            "start_byte": store.get_partition_offset_bytes(disk, p.get("device", "")),
+                            "label": p.get("label", ""),
+                            "type": p.get("type", "Primary"),
+                            "role": "system" if p.get("system") or p.get("active") else "data",
+                            "letter": p.get("device", ""),
+                        }
+                        for p in disk.get("partitions", [])
+                        if p.get("type") != "Unallocated"
+                    ]
+                LinuxDiskEngine.write_partition_table(img_path, "MBR", pt_specs, total_sz)
 
             if cancelled := self._run_step(0.75, "Rebuilding Master Boot Record...", 0.09):
                 return cancelled
