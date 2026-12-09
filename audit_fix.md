@@ -1,130 +1,96 @@
-# DiskMan — Audit Fix Plan
+# DiskMan — Deep Source Audit & Remediation
 
-**Audit baseline:** `main` at `f62c27f848f7c7c040c39a5c90974c107465aa6b` (4 Dec 2026)  
-**Document status:** Safety-first remediation plan. Do not use this document as proof that physical-disk operations are safe.  
-**Scope:** Physical-device discovery, operation routing, destructive confirmation, partition geometry and recovery semantics.
+**Audit scope:** Current main source snapshot; detailed review of device discovery/identity, operation routing, physical-device confirmation, partition geometry, state mutation and operation cancellation.  
+**Safety:** No destructive physical-device operation was executed. All validation recommendations require mocked device backends and sparse image fixtures.
 
-## Executive summary
+## Source evidence reviewed
 
-DiskMan's latest CI run failed in all four matrix jobs at the unit-test step (Windows 3.11 and Linux 3.10/3.11/3.12). The most serious source-level concern is the separation between discovered physical disks and the managed image-backed disk state used by operation lookup. Until that boundary is corrected and tested, physical-disk operations must be considered unsafe or unsupported.
+| File | Blob SHA | Lines | Reviewed areas |
+|---|---|---:|---|
+| `core/disk_store.py` | `e2e623a293d34b149e00651e3fa609b59a13cb82` | 1243 | host discovery, lsblk geometry, managed registry, target lookup, protection, snapshots, mutation |
+| `core/operation_service.py` | `6927246c5b7e30d981f08fbfece4e99d34be0be5` | 472 | preflight guards, operation dispatch, result/mutation reporting |
+| `core/disk_engine.py` | current source fetched | 165 | platform facade and removable-target discovery |
+| `core/linux_disk_engine.py` | current source fetched | >240 | physical-device detection and geometry primitives (partial range review) |
+| `core/windows_disk_engine.py` | current source fetched | >260 | Windows target checks, DiskPart command construction and discovery (partial range review) |
+| `core/operations/base_operation.py` | current source fetched | 105 | cancellation/status contract |
+| `tests/test_disk_store_and_ops.py`, `tests/test_linux_disk_engine.py`, `tests/test_windows_disk_engine.py` | fetched from main | — | mock/image tests and safety-guard coverage spot-check |
 
-**Immediate release recommendation:** Disable or clearly gate destructive physical-disk operations on platforms where the complete device-to-operation path is not implemented and verified.
-
-## Findings and remediation
+## Confirmed findings
 
 ### DM-01 — Physical-device discovery and operation lookup use different registries
+**Severity: Critical**  
+**Locations:** `core/disk_store.py:503–510, 644–663, 707–721`; `core/operation_service.py:146–171`
 
-**Severity:** Critical  
-**Primary files:** `core/disk_store.py`, `core/operation_service.py`, `core/operations/partition_ops/`  
-**Evidence:** Physical disks are returned through host-device discovery (including `get_all_non_wmi_disks()`), while `_find_disk_and_partition()` searches `managed_disks`. These are not guaranteed to represent the same device set. Partition operations use this lookup to resolve targets.
+`get_all_non_wmi_disks()` returns live physical devices discovered by Windows storage APIs or Linux `lsblk` at disk_store.py 503–510. These discovered objects are not inserted into `_state["managed_disks"]`. However, `_find_disk_and_partition()` at 707–721 searches only that managed list. The destructive-operation preflight at operation_service.py 156–157 asks that managed-only lookup whether the target is physical, and requires `confirm_physical` only when a matching object is found.
 
-**Risk:** A real device can be visible in the UI but not resolve to the object required by the operation. Depending on the operation path, this can result in a failed/no-op operation or an incorrect physical-device execution path.
+**Impact:** A discovered physical target can be visible to the UI while the confirmation lookup returns `None`. The code then does not enforce the explicit physical-confirmation branch. Whether a specific operation reaches a native destructive backend depends on that operation's own target resolution; this mismatch is sufficient to make the central confirmation guarantee unreliable.
 
-**Fix**
-1. Define a single typed device model for image-backed, virtual and physical devices.
-2. Give each device a stable identity: platform device path plus hardware/partition identifiers where available.
-3. Resolve operation targets through a dedicated device registry, not a private image-state list.
-4. Make every operation declare supported device types and platforms.
-5. Reject unsupported combinations before showing progress or mutating anything.
-6. Return explicit `UNSUPPORTED`, `NOT_FOUND` or `FAILED` results; never report success for a no-op.
+**Required fix:** Resolve all target identities through one authoritative typed device registry. Discovery objects must retain stable device identity and `is_physical`/host-protection attributes through operation creation. Fail closed when a target cannot be resolved; do not treat missing metadata as evidence that a target is an image.
 
-**Acceptance tests**
-- Discover a mocked physical device and execute every operation against it.
-- Verify unsupported operations fail before any subprocess or write call.
-- Verify image-backed operations still work.
-- Assert a missing target cannot produce a success result.
+**Required tests:** Mock an lsblk physical disk and a Windows PhysicalDrive that are visible but absent from managed image state. Attempt every destructive action without confirmation and assert it is rejected before any backend call. Repeat with stale/disappearing devices and duplicate partition IDs.
 
-### DM-02 — Physical-disk confirmation depends on managed-state lookup
+### DM-02 — Linux partition offsets are fabricated from partition sizes
+**Severity: High**  
+**Locations:** `core/disk_store.py:233–242, 254–299`
 
-**Severity:** Critical  
-**Primary file:** `core/operation_service.py`  
-**Evidence:** The confirmation gate checks the result of `_find_disk_and_partition()` for an `is_physical` property. If the physical device is not in the managed-state registry, that lookup can return no device and the confirmation check may be skipped.
+The `lsblk` projection requests NAME/KNAME/SIZE/TYPE/FSTYPE/LABEL/MODEL/SERIAL/MOUNTPOINT/TRAN/ROTA/PTTYPE at lines 233–235, but not the partition start offset. The code initializes a cursor at 1 MiB and assigns each child's `start_byte` from that cursor at 255–282, then advances by partition size at 284. It calculates unallocated space as total disk size minus the sum of partition sizes at 285–299.
 
-**Fix**
-1. Resolve the target from the canonical host-device registry.
-2. Require explicit confirmation for every physical device, not only those represented in managed image state.
-3. Bind confirmation to the exact device identity and operation, not a generic boolean.
-4. Revalidate device identity immediately before execution.
-5. Require a second confirmation for operations that erase partition tables or overwrite sectors.
-6. Refuse system/boot devices independently of user confirmation unless a separately designed recovery workflow explicitly supports them.
+**Impact:** Real disks may contain alignment gaps, reserved regions, extended/logical layouts, metadata areas or partitions whose offsets are not the cumulative sum of preceding sizes. Displayed geometry and any later offset-based operation can target the wrong byte range.
 
-**Acceptance tests**
-- Physical target without confirmation is rejected.
-- Physical target with confirmation for a different device is rejected.
-- Device path/serial changes between selection and execution are rejected.
-- Image-backed virtual disks do not trigger physical-disk confirmation.
-- System/boot devices are rejected by independent protection checks.
+**Required fix:** Request and parse actual `START` (and units) from lsblk or query the kernel partition table. Preserve exact offsets and gaps; never synthesize physical geometry. Validate every partition range against device size and overlap.
 
-### DM-03 — Linux partition offsets are inferred instead of read from the partition table
+**Required tests:** Fixture disks with gaps, non-1-MiB starts, GPT metadata, logical partitions and trailing reserved space. Compare imported offsets with an authoritative fixture.
 
-**Severity:** High  
-**Primary file:** `core/disk_store.py` — `_discover_lsblk_disks()`  
-**Evidence:** The inspected discovery path does not request actual partition start offsets and constructs positions using a running cursor and partition sizes.
+### DM-03 — Snapshot terminology overstates what is backed up
+**Severity: High (data-loss expectation)**  
+**Location:** `core/disk_store.py:674–699`
 
-**Risk:** Gaps, alignment, reserved areas and non-contiguous partition layouts can be displayed incorrectly.
+`save_snapshot()` serializes application JSON state, including the managed disk registry, to a timestamped JSON file. It does not copy raw sectors, partition contents or filesystem data. The docstring mentions a “header backup”, but the payload shown is the application state object.
 
-**Fix**
-1. Query actual start and size values in sectors/bytes from `lsblk` or a partition-table parser.
-2. Preserve units explicitly and convert with checked integer arithmetic.
-3. Represent unknown geometry as unknown rather than inventing an offset.
-4. Validate discovered geometry against the disk's reported capacity.
+**Impact:** Users may interpret “pre-operation snapshot” as a recoverable disk backup. It cannot restore overwritten sectors or file contents.
 
-**Acceptance tests**
-- Fixtures containing gaps, alignment offsets, extended/logical partitions and GPT metadata.
-- Verify all displayed offsets match fixture values exactly.
-- Reject overlapping or out-of-bounds partition geometry.
+**Required fix:** Rename this feature to “operation-state snapshot” unless actual block-level backup is implemented. Explain that it is metadata rollback only. Keep a separate verified backup/restore feature with capacity, consistency and recovery validation.
 
-### DM-04 — JSON state snapshots are not physical-disk backups
+**Required tests:** Assert snapshot contents contain only metadata and ensure UI/help text never promises file or sector recovery.
 
-**Severity:** High  
-**Primary file:** `core/disk_store.py` — `save_snapshot()`  
-**Evidence:** The inspected snapshot stores application state as JSON; it does not preserve physical disk sectors or partition contents.
+### DM-04 — Operation exceptions can leave the active-operation pointer stale
+**Severity: High**  
+**Locations:** `core/operation_service.py:216–229`
 
-**Fix**
-1. Rename and document this feature as an application-state snapshot.
-2. Do not describe it as a disk backup or rollback.
-3. Before destructive operations, require a separate verified backup workflow where recovery is promised.
-4. Record operation intent, target identity, preflight results and final status in an audit log.
+The service sets `self._active_operation = operation` at line 217, calls `operation.execute()` at 218, then clears the pointer at 219. There is no `try/finally` around that call. If `execute()` raises rather than returning an OperationResult, the pointer remains set and the remainder of the queue is abandoned by the exception.
 
-**Acceptance tests**
-- UI and documentation clearly distinguish state snapshot from data backup.
-- Failed operations do not claim that disk data can be restored from a JSON snapshot.
+**Impact:** Later cancellation can target an operation that is no longer running; queued operations may stop without structured failure results; UI state may not reconcile.
 
-### DM-05 — CI is red and the failure cause is not yet documented
+**Required fix:** Clear active-operation state in `finally`; convert unexpected exceptions into explicit failed operation results; define whether remaining queued operations continue or stop after failure.
 
-**Severity:** High  
-**Evidence:** Latest `DiskMan CI` run 4 failed at the unit-test step on all four matrix jobs. Syntax checks and dependency installation completed on Linux before the tests failed.
+**Required tests:** Inject an operation that raises; assert active pointer is cleared, status is failed, subsequent queue policy is respected, and cancellation does not affect a stale operation.
 
-**Fix**
-1. Retrieve and preserve the full pytest output for each matrix job.
-2. Identify shared failures versus platform-specific failures.
-3. Fix root causes; do not weaken or skip tests to obtain a green badge.
-4. Add a CI summary artifact containing failed test names and tracebacks.
+### DM-05 — Operation result can report success while state mutation failed
+**Severity: High**  
+**Location:** `core/operation_service.py:221–242`
 
-**Acceptance tests**
-- All supported matrix jobs pass.
-- Tests are not conditionally skipped to hide unsupported physical-disk behaviour.
-- A separate mocked destructive-operation test suite runs on every platform.
+After a native operation returns success, the service calls `apply_operation_mutation()` and stores its boolean in `mutated` (223–229). The result status is still derived only from `operation_result.success` at 232–237. A false mutation result therefore yields a successful operation result with `mutated: false`.
 
-## Mandatory safety architecture
+**Impact:** UI and downstream code can report a successful operation while DiskMan's internal model remains stale or inconsistent with the actual disk.
 
-Before enabling real physical-disk writes:
+**Required fix:** Define operation success separately from model-sync success. If the native mutation succeeded but state reconciliation failed, return a distinct “completed, reconciliation required” state and force a fresh device scan. Do not silently present it as fully successful.
 
-- [ ] Canonical physical-device registry and stable identity.
-- [ ] Boot/system-device detection using actual OS mount/device relationships.
-- [ ] Explicit target confirmation tied to device identity.
-- [ ] Preflight validation immediately before every destructive operation.
-- [ ] Checked subprocess exit codes and bounded timeouts.
-- [ ] Cancellation semantics that do not leave a half-reported success.
-- [ ] Structured operation result with truthful partial-failure states.
-- [ ] Tests proving unsupported paths cannot mutate a device.
+**Required tests:** Mock successful backend operation with failed state mutation and assert a visible reconciliation-required outcome.
 
-## Implementation order
+## Additional design risks requiring operation-by-operation reproduction
 
-1. **P0:** Disable unsafe physical operations until DM-01 and DM-02 are fixed.
-2. **P0:** Correct target resolution and confirmation.
-3. **P1:** Fix CI failures and establish reliable test reporting.
-4. **P1:** Correct Linux partition geometry.
-5. **P2:** Clarify snapshot semantics and implement genuine recovery only if the product promises it.
+- The Windows physical-target guard is implemented in `WindowsDiskEngine.is_protected_windows_target`, but every operation must be shown to call it immediately before native execution. A preflight check alone is vulnerable to stale device identity.
+- The base operation cancellation contract is cooperative: `BaseOperation.cancel()` sets a flag and status; operations must poll `_check_cancelled()`. Audit each long-running operation for bounded cancellation latency and subprocess termination.
+- `get_all_non_wmi_disks()` returns discovered live objects and managed virtual images in one list; the UI must preserve the source/type distinction and must not use display names as unique target identity.
 
-**Audit limitation:** This plan is based on source inspection and the observed CI run. Physical devices were not attached or tested. No real disk operation was executed during the audit.
+## Priority
+
+1. P0: DM-01 authoritative device identity and fail-closed physical confirmation.
+2. P0: DM-02 exact physical geometry.
+3. P1: DM-04 exception-safe operation lifecycle.
+4. P1: DM-05 truthful operation/reconciliation status.
+5. P2: DM-03 accurately name and describe metadata snapshots.
+
+## Audit limitations
+
+The operation registry and high-risk paths are reviewed with exact line evidence. This report does not claim that every partition operation class, every UI action mapping or every platform-native command has been exhaustively line-reviewed. Before enabling real-disk destructive actions, every operation class must be traced from UI action through target resolution to its final native write call and tested with a mocked device.
