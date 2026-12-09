@@ -129,3 +129,26 @@ The cross-platform engine work introduced in commit `f62c27f848f7c7c040c39a5c909
 - The Windows engine is now documented as 1,223 lines and the Linux engine as 1,712 lines, but both were only partially reviewed previously. This commit does not provide an exhaustive destructive-operation trace.
 
 **Disposition:** DM-01 through DM-05 remain open. Treat real physical-disk destructive actions as unsafe for production until target identity/confirmation, exact geometry, exception-safe operation lifecycle and truthful post-operation reconciliation are fixed and tested. Use mocked APIs and sparse images only. No code or tests were run for this documentation-only commit.
+
+
+## Latest commit re-audit — 9 Dec 2026
+
+**Commit:** `17a715adbb2b1751f285d2c20c80ac98379fd711` — `docs: deepen source audit with line-level evidence`.
+
+### Review
+
+This commit replaces the earlier short remediation summary with a more detailed source audit. It adds line-level evidence for DM-01 through DM-05 and explicitly acknowledges that Linux/Windows engine reviews are partial, not exhaustive. It is documentation-only and does not change runtime behavior or close any finding.
+
+**CI evidence:** The DiskMan CI workflow for this commit failed in all four matrix jobs. The captured Linux run fails `test_host_protection_blocks_destructive_operation_on_root` at `tests/test_disk_store_and_ops.py:46`: the test calls `is_protected_target("Disk0", "C:")` and expects the Windows-style identifiers to identify the host root.
+
+### New finding DM-06 — host-protection test uses Windows identifiers in the cross-platform suite
+**Severity: Medium (CI blocker / invalid cross-platform assertion)**  
+**Location:** `tests/test_disk_store_and_ops.py:42–47`.
+
+The test is executed on Linux but supplies `Disk0` and `C:`. On Linux, `get_all_non_wmi_disks()` discovers host disks using lsblk and host mount information; the system-root representation is not guaranteed to use those Windows identifiers. Consequently the test does not exercise the actual Linux root device and fails with `protected == False`. The assertion is platform-inaccurate and cannot establish that Linux root protection is broken or safe.
+
+**Required fix:** Make the test platform-aware or inject a deterministic fake host-disk/partition inventory. On Linux, assert protection using the discovered root mount/device identity; on Windows, use the actual Windows system volume representation. Add a negative control for a non-system data disk. Keep destructive backends mocked.
+
+**CI evidence boundary:** The failure is a confirmed test/CI defect. The logs do not prove that the production host-protection implementation is unsafe; they show that this test's Windows-specific fixture is invalid on Linux. Inspect the other matrix job logs after fixing this first failure to identify any additional platform-specific failures.
+
+**Disposition:** DM-06 is confirmed as a test portability issue. DM-01 through DM-05 remain open. Do not use real disks for validation; use mocked APIs and sparse image fixtures. No local tests or destructive operations were run during this review.
