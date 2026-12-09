@@ -94,3 +94,25 @@ After a native operation returns success, the service calls `apply_operation_mut
 ## Audit limitations
 
 The operation registry and high-risk paths are reviewed with exact line evidence. This report does not claim that every partition operation class, every UI action mapping or every platform-native command has been exhaustively line-reviewed. Before enabling real-disk destructive actions, every operation class must be traced from UI action through target resolution to its final native write call and tested with a mocked device.
+
+
+## Update — current-main source reconciliation (9 Dec 2026)
+
+The audited core files were fetched again from the current default branch. Their blob IDs still match the source evidence used for the original findings:
+
+| File | Current blob SHA | Current lines | Reconciliation |
+|---|---|---:|---|
+| `core/disk_store.py` | `e2e623a293d34b149e00651e3fa609b59a13cb82` | 1,243 | Unchanged; DM-01/DM-02/DM-03 evidence remains applicable. |
+| `core/operation_service.py` | `6927246c5b7e30d981f08fbfece4e99d34be0be5` | 472 | Unchanged; DM-01/DM-04/DM-05 evidence remains applicable. |
+| `core/linux_disk_engine.py` | `317880d6c06156aa3c740fd72db8c69c56d37433` | 1,712 | Prior review was partial; the complete backend is not certified by the earlier spot-check. |
+| `core/windows_disk_engine.py` | `0b42c61d9da78844e346506cf62b51a7010483d6` | 1,223 | Prior review was partial; destructive Windows command paths still need a dedicated pass. |
+
+The cross-platform engine work introduced in commit `f62c27f848f7c7c040c39a5c90974c107465aa6b` adds the `DiskEngine` facade and Windows physical-disk/VHD/operation handling. The current disk-store and operation-service blobs above are unchanged from the audited snapshot, so the previous confirmed findings have not been invalidated by a later change to those files. The Windows backend is materially larger than the earlier brief line-range review; its presence and tests must not be mistaken for exhaustive safety validation.
+
+### Current risk disposition
+
+- DM-01 (physical-device identity/confirmation), DM-02 (synthesized Linux partition offsets), DM-03 (metadata snapshot semantics), DM-04 (stale active-operation pointer on exception), and DM-05 (success reporting after failed model mutation) remain **open** pending source fixes and regression evidence.
+- Do not run destructive operations against real disks to validate these findings. Use mocked platform APIs and sparse image fixtures.
+- Before treating the Windows backend as audited, trace every destructive operation from UI target selection through device identity, protection preflight, native command construction, command exit status, and post-operation verification. In particular, test stale/disappearing device identities, system-volume protection, DiskPart failure, short writes, cancellation during subprocess execution, and rollback after partial failure.
+
+**Validation boundary:** This update reconciles current file hashes and line counts; it does not claim a fresh exhaustive line-by-line review of all 1,712 Linux-engine lines or 1,223 Windows-engine lines. No tests or destructive device operations were run for this documentation update.
