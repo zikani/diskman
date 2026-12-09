@@ -116,3 +116,16 @@ The cross-platform engine work introduced in commit `f62c27f848f7c7c040c39a5c909
 - Before treating the Windows backend as audited, trace every destructive operation from UI target selection through device identity, protection preflight, native command construction, command exit status, and post-operation verification. In particular, test stale/disappearing device identities, system-volume protection, DiskPart failure, short writes, cancellation during subprocess execution, and rollback after partial failure.
 
 **Validation boundary:** This update reconciles current file hashes and line counts; it does not claim a fresh exhaustive line-by-line review of all 1,712 Linux-engine lines or 1,223 Windows-engine lines. No tests or destructive device operations were run for this documentation update.
+
+
+## Update — pushed commit review (9 Dec 2026, second pass)
+
+**Commit reviewed:** `6c4b40014a6b29bb3cd17c5c1b651bddfec84e38` — `audit: reconcile DiskMan audit with current source snapshot`.
+
+### Commit disposition
+
+- This is documentation-only. It records blob IDs and line counts for the current disk store, operation service, Linux engine and Windows engine; it does not change executable code or close a remediation item.
+- The reconciliation explicitly confirms that `core/disk_store.py` and `core/operation_service.py` remain at the audited blob IDs. DM-01 through DM-05 therefore remain applicable.
+- The Windows engine is now documented as 1,223 lines and the Linux engine as 1,712 lines, but both were only partially reviewed previously. This commit does not provide an exhaustive destructive-operation trace.
+
+**Disposition:** DM-01 through DM-05 remain open. Treat real physical-disk destructive actions as unsafe for production until target identity/confirmation, exact geometry, exception-safe operation lifecycle and truthful post-operation reconciliation are fixed and tested. Use mocked APIs and sparse images only. No code or tests were run for this documentation-only commit.
