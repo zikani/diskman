@@ -687,7 +687,7 @@ class TestAuditFixes(unittest.TestCase):
             "Format Partition", "/dev/sdz", "/dev/sdz1", "Primary",
             params={"fs_type": "EXT4", "confirm_physical": True},
         )
-        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[physical]), \\
+        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[physical]), \
              patch.object(svc, "_build_operation") as mock_build:
             result = svc.execute_queue([op])
         self.assertFalse(result[0]["success"])
