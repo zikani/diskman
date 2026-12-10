@@ -227,6 +227,24 @@ class OperationService:
                     if not is_whole_disk_op and t_part and t_part not in (disk_obj.get("device"), "Disk", "Unallocated") and part_obj is None:
                         blocked_msg = f"Blocked {queued.action}: partition '{t_part}' was not found on {disk_obj.get('device')}."
                         break
+                    # Linux lsblk imports explicitly mark missing/invalid START geometry.
+                    # Do not permit partition-level destructive writes against an
+                    # unverified, overlapping, or disk-boundary-truncated range.
+                    if (
+                        not is_whole_disk_op
+                        and part_obj is not None
+                        and disk_obj.get("is_physical")
+                        and (
+                            part_obj.get("geometry_verified") is False
+                            or part_obj.get("geometry_overlap") is True
+                            or part_obj.get("geometry_truncated") is True
+                        )
+                    ):
+                        blocked_msg = (
+                            f"Blocked {queued.action}: partition {t_part} on {t_disk} "
+                            "has invalid/unverified physical geometry; refresh/reconcile first."
+                        )
+                        break
                     if (
                         queued.action in self.destructive_actions
                         and disk_obj.get("is_physical")
