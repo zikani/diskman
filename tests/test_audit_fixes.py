@@ -718,5 +718,30 @@ class TestAuditFixes(unittest.TestCase):
         unallocated = [p for p in disks[0]["partitions"] if p.get("type") == "Unallocated"]
         self.assertTrue(any(int(p["total"]) == gap for p in unallocated))
 
+    def test_lsblk_missing_or_truncated_start_never_invents_free_space(self):
+        mib = 1024 ** 2
+        fake_lsblk = {
+            "blockdevices": [{
+                "name": "sdf", "kname": "sdf", "size": 32 * mib,
+                "type": "disk", "pttype": "gpt",
+                "children": [
+                    {"name": "sdf1", "kname": "sdf1", "start": None,
+                     "size": 8 * mib, "type": "part", "fstype": "ext4"},
+                    {"name": "sdf2", "kname": "sdf2", "start": (30 * mib) // 512,
+                     "size": 8 * mib, "type": "part", "fstype": "ext4"},
+                ],
+            }]
+        }
+        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \\
+             patch("core.disk_store.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(fake_lsblk))):
+            disks = self.store._discover_lsblk_disks()
+        parts = disks[0]["partitions"]
+        sdf1 = next(p for p in parts if p["device"] == "/dev/sdf1")
+        sdf2 = next(p for p in parts if p["device"] == "/dev/sdf2")
+        self.assertFalse(sdf1["geometry_verified"])
+        self.assertFalse(sdf2["geometry_verified"])
+        self.assertTrue(sdf2["geometry_truncated"])
+        self.assertFalse(any(p.get("type") == "Unallocated" for p in parts))
+
 if __name__ == "__main__":
     unittest.main()
