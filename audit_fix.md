@@ -162,7 +162,7 @@ The test is executed on Linux but supplies `Disk0` and `C:`. On Linux, `get_all_
 ### Re-review findings against current code
 
 - **DM-01 — target identity:** `resolve_target()` now searches both managed and discovered devices and detects duplicate partition IDs. However, a mismatched explicit disk+partition pair could fall through to global partition lookup and return a partition belonging to another disk. Fixed in this follow-up: when disk_id resolves, partition lookup is confined to that disk; a miss fails closed.
-- **DM-02 — Linux geometry:** lsblk requests START and uses sector-derived byte offsets, but the projection previously suppressed gaps of 1 MiB or less and could mark a boundary-truncated partition as geometry verified. Fixed: every positive inter-partition and trailing gap is represented; first-partition reserved/alignment space is not misclassified as allocatable; out-of-bounds ranges are tagged unverified/truncated. Destructive partition-level actions now fail closed for physical partitions with explicitly unverified, overlapping, or truncated geometry.
+- **DM-02 — Linux geometry:** lsblk requests START and uses sector-derived byte offsets, but the projection previously suppressed gaps of 1 MiB or less and could mark a boundary-truncated partition as geometry verified. Fixed: every positive inter-partition and trailing gap is represented; first-partition reserved/alignment space is not misclassified as allocatable; out-of-bounds ranges are tagged unverified/truncated; missing START values no longer produce synthetic free-space totals from partition-size sums. Destructive partition-level actions now fail closed for physical partitions with explicitly unverified, overlapping, or truncated geometry.
 - **DM-03 — snapshots:** current implementation writes an `operation_state_metadata` JSON state snapshot and explicitly disclaims raw-sector/filesystem capture. It is metadata only, not a backup. This is a terminology/data-expectation mitigation, not recoverability.
 - **DM-04 — operation lifecycle:** current `execute_queue()` wraps `operation.execute()` in exception handling and `finally` clears `_active_operation`; queue policy produces failed/skipped outcomes as tested. This does not certify subprocess cancellation for every operation.
 - **DM-05 — state reconciliation:** successful native execution with failed model mutation yields `completed_reconciliation_required` and reload/scan. This accurately flags stale model risk, but cannot verify native disk state.
@@ -173,7 +173,7 @@ The test is executed on Linux but supplies `Disk0` and `C:`. On Linux, `get_all_
 Added tests for:
 1. Preventing explicit `/dev/sda` + `/dev/sdb1` from cross-disk fallback.
 2. Blocking destructive partition-level operations on physical partitions whose geometry is explicitly unverified (even with physical confirmation).
-3. Preserving sub-MiB partition gaps in lsblk-derived geometry.
+3. Preserving sub-MiB partition gaps in lsblk-derived geometry.\n4. Refusing to synthesize free-space regions when START data is absent and flagging disk-boundary-truncated ranges.
 
 ### Scope — preview server
 
