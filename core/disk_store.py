@@ -324,7 +324,12 @@ class DiskStateStore:
                         "system": mp in ("/", "/boot", "/boot/efi"),
                         "cluster_size": 4096,
                         "start_byte": start_byte,
-                        "geometry_verified": start_byte is not None,
+                        "geometry_verified": (
+                            start_byte is not None and c_sz <= size_b - start_byte
+                        ),
+                        "geometry_truncated": (
+                            start_byte is not None and c_sz > size_b - start_byte
+                        ),
                         "geometry_overlap": False,
                         "description": f"Linux Partition ({c.get('name')})",
                     })
