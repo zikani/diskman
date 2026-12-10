@@ -78,7 +78,11 @@ async function ensureRuntimeDependenciesAsync() {
   const env = { ...process.env, DEBIAN_FRONTEND: 'noninteractive' };
   await runCmdAsync('apt-get', ['update'], env);
   if (shuttingDown) return false;
-  const status = await runCmdAsync('apt-get', ['install', '-y', '--no-install-recommends', ...pkgs], env);
+  let status = await runCmdAsync('apt-get', ['install', '-y', '--no-install-recommends', ...pkgs], env);
+  if (status !== 0 && !shuttingDown) {
+    await runCmdAsync('dpkg', ['--configure', '-a'], env);
+    status = await runCmdAsync('apt-get', ['install', '-y', '-f', '--no-install-recommends', ...pkgs], env);
+  }
   if (status !== 0) {
     console.error('[diskman] Warning: apt-get install exited with status', status);
     installStatus = `Dependency setup failed (exit ${status})`;
@@ -89,6 +93,11 @@ async function ensureRuntimeDependenciesAsync() {
 }
 
 function cleanupDisplayLock() {
+  for (const cmd of ['Xvfb :99', `rfbport ${VNC_PORT}`, `127.0.0.1:${WS_PORT}`]) {
+    try {
+      spawnSync('pkill', ['-f', cmd], { stdio: 'ignore' });
+    } catch (_) {}
+  }
   for (const lockFile of ['/tmp/.X99-lock', '/tmp/.X11-unix/X99']) {
     try {
       if (fs.existsSync(lockFile)) {
@@ -112,19 +121,34 @@ function spawnProc(cmd, args, options = {}) {
   return proc;
 }
 
+let httpServer = null;
+
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  for (const proc of children) {
+  if (httpServer) {
     try {
-      proc.kill('SIGTERM');
+      httpServer.close();
     } catch (_) {}
   }
-  setTimeout(() => process.exit(0), 300);
+  for (const proc of children) {
+    try {
+      if (!proc.killed) proc.kill('SIGTERM');
+    } catch (_) {}
+  }
+  setTimeout(() => {
+    for (const proc of children) {
+      try {
+        if (proc.exitCode === null) proc.kill('SIGKILL');
+      } catch (_) {}
+    }
+    setTimeout(() => process.exit(0), 100);
+  }, 250);
 }
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+process.on('SIGHUP', shutdown);
 
 async function startDesktopStack() {
   const ok = await ensureRuntimeDependenciesAsync();
@@ -322,8 +346,20 @@ function startHttpProxyServer() {
     });
   });
 
+  httpServer = server;
+  let listenRetries = 0;
+
   server.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE' && listenRetries < 10 && !shuttingDown) {
+      listenRetries += 1;
+      console.warn(`[diskman] Port ${PORT} busy, retrying bind (${listenRetries}/10)...`);
+      setTimeout(() => {
+        if (!shuttingDown) server.listen(PORT, '0.0.0.0');
+      }, 300);
+      return;
+    }
     console.error('[diskman] HTTP server error:', err.message);
+    process.exit(1);
   });
 
   server.listen(PORT, '0.0.0.0', () => {
