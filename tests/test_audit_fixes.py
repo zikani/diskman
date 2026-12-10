@@ -732,7 +732,7 @@ class TestAuditFixes(unittest.TestCase):
                 ],
             }]
         }
-        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \\
+        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \
              patch("core.disk_store.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(fake_lsblk))):
             disks = self.store._discover_lsblk_disks()
         parts = disks[0]["partitions"]
