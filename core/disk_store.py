@@ -4,6 +4,7 @@ Discovers real host filesystems/block devices via psutil/lsblk/sysfs and manages
 with MBR/GPT partition tables, binary superblock/VBR slices, safety guards, and snapshots.
 """
 
+import errno
 import json
 import logging
 import os
@@ -11,12 +12,13 @@ import platform
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import psutil
 
 from core.disk_engine import DiskEngine
 from core.linux_disk_engine import LinuxDiskEngine
+from core.utils import mark_file_sparse
 from core.windows_disk_engine import WindowsDiskEngine
 
 logger = logging.getLogger(__name__)
@@ -90,12 +92,21 @@ class DiskStateStore:
 
     def _ensure_sparse_image(self, filename: str, size_bytes: int) -> str:
         path = os.path.join(_disks_dir(), filename)
+        target_sz = max(16 * MIB, int(size_bytes))
         if not os.path.exists(path):
             try:
                 with open(path, "wb") as f:
-                    f.truncate(max(16 * MIB, int(size_bytes)))
-            except Exception as e:
-                logger.warning("Could not allocate sparse image %s: %s", path, e)
+                    mark_file_sparse(f)
+                    f.truncate(target_sz)
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    try:
+                        with open(path, "wb") as f:
+                            f.truncate(min(target_sz, 32 * MIB))
+                    except OSError as exc2:
+                        logger.warning("Could not allocate fallback image %s: %s", path, exc2)
+                else:
+                    logger.warning("Could not allocate sparse image %s: %s", path, exc)
         return path
 
     @staticmethod
@@ -145,12 +156,17 @@ class DiskStateStore:
             img_path, disk.get("partition_table", "GPT"), pt_specs, total_b
         )
         if reformat_partitions:
+            img_actual_sz = os.path.getsize(img_path) if os.path.exists(img_path) else 0
             for p in disk.get("partitions", []):
                 if p.get("type") == "Unallocated":
                     continue
+                off_b = int(p.get("start_byte", DEFAULT_FIRST_OFFSET))
+                if img_actual_sz < off_b + 65536 and platform.system() == "Windows":
+                    # Non-sparse FS fallback: avoid failing when volume cannot expand sparsely
+                    continue
                 LinuxDiskEngine.format_partition_slice(
                     img_path=img_path,
-                    offset_bytes=int(p.get("start_byte", DEFAULT_FIRST_OFFSET)),
+                    offset_bytes=off_b,
                     size_bytes=int(p.get("total", 16 * MIB)),
                     fs_type=p.get("file_system", "EXT4"),
                     label=p.get("label", ""),
@@ -230,12 +246,15 @@ class DiskStateStore:
         return parts
 
     def _discover_lsblk_disks(self) -> List[Dict]:
-        """Discover real Linux physical block devices via lsblk + LinuxDiskEngine probes."""
+        """Discover real Linux physical block devices via lsblk using real partition START offsets."""
         if not shutil.which("lsblk"):
             return []
         try:
             res = subprocess.run(
-                ["lsblk", "-J", "-b", "-o", "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,MODEL,SERIAL,MOUNTPOINT,TRAN,ROTA,PTTYPE"],
+                [
+                    "lsblk", "-J", "-b", "-o",
+                    "NAME,KNAME,START,SIZE,TYPE,FSTYPE,LABEL,MODEL,SERIAL,MOUNTPOINT,TRAN,ROTA,PTTYPE",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -254,12 +273,18 @@ class DiskStateStore:
                 dev_path = f"/dev/{dev.get('kname') or dev.get('name')}"
                 probe = LinuxDiskEngine.probe_smart_and_temp(dev_path, model=dev.get("model") or "")
                 children = dev.get("children") or []
-                plist = []
-                used_sum = 0
-                cursor = DEFAULT_FIRST_OFFSET
+                raw_parts = []
                 for c in children:
-                    c_sz = int(c.get("size") or 0)
-                    used_sum += c_sz
+                    c_sz = max(0, int(c.get("size") or 0))
+                    raw_start = c.get("start")
+                    start_byte: Optional[int] = None
+                    if raw_start is not None and str(raw_start).strip() != "":
+                        try:
+                            parsed_start = int(raw_start) * 512
+                            if 0 <= parsed_start < size_b:
+                                start_byte = parsed_start
+                        except (TypeError, ValueError):
+                            start_byte = None
                     mp = c.get("mountpoint") or ""
                     c_used = 0
                     c_free = c_sz
@@ -270,11 +295,11 @@ class DiskStateStore:
                             c_used, c_free, c_pct = int(u.used), int(u.free), float(u.percent)
                         except OSError as exc:
                             logger.debug("disk_usage failed on %s: %s", mp, exc)
-                    plist.append({
+                    raw_parts.append({
                         "device": f"/dev/{c.get('kname') or c.get('name')}",
                         "mount_point": mp,
                         "file_system": (c.get("fstype") or "RAW").upper(),
-                        "total": c_sz,
+                        "total": min(c_sz, size_b - start_byte) if start_byte is not None else c_sz,
                         "used": c_used,
                         "free": c_free,
                         "percent": c_pct,
@@ -282,12 +307,42 @@ class DiskStateStore:
                         "type": "Primary",
                         "system": mp in ("/", "/boot", "/boot/efi"),
                         "cluster_size": 4096,
-                        "start_byte": cursor,
+                        "start_byte": start_byte,
+                        "geometry_verified": start_byte is not None,
                         "description": f"Linux Partition ({c.get('name')})",
                     })
-                    cursor += c_sz
-                if size_b - used_sum > MIB:
-                    rem = size_b - used_sum
+
+                plist: List[Dict] = []
+                verified = [p for p in raw_parts if p.get("start_byte") is not None]
+                unverified = [p for p in raw_parts if p.get("start_byte") is None]
+                verified.sort(key=lambda item: int(item["start_byte"]))
+
+                prev_end = DEFAULT_FIRST_OFFSET
+                for p in verified:
+                    sb = int(p["start_byte"])
+                    if sb - prev_end > MIB:
+                        gap = sb - prev_end
+                        plist.append({
+                            "device": "Unallocated",
+                            "mount_point": "",
+                            "file_system": "N/A",
+                            "total": gap,
+                            "used": 0,
+                            "free": gap,
+                            "percent": 0.0,
+                            "label": "Unallocated",
+                            "type": "Unallocated",
+                            "system": False,
+                            "start_byte": prev_end,
+                        })
+                    elif sb < prev_end:
+                        logger.warning("Overlapping/unaligned Linux partition geometry on %s at %s", dev_path, p.get("device"))
+                    plist.append(p)
+                    prev_end = max(prev_end, sb + int(p["total"]))
+
+                plist.extend(unverified)
+                if verified and size_b - prev_end > MIB:
+                    rem = size_b - prev_end
                     plist.append({
                         "device": "Unallocated",
                         "mount_point": "",
@@ -299,8 +354,26 @@ class DiskStateStore:
                         "label": "Unallocated",
                         "type": "Unallocated",
                         "system": False,
-                        "start_byte": cursor,
+                        "start_byte": prev_end,
                     })
+                elif not verified:
+                    used_sum = sum(int(p.get("total", 0)) for p in raw_parts)
+                    if size_b - used_sum > MIB:
+                        rem = size_b - used_sum
+                        plist.append({
+                            "device": "Unallocated",
+                            "mount_point": "",
+                            "file_system": "N/A",
+                            "total": rem,
+                            "used": 0,
+                            "free": rem,
+                            "percent": 0.0,
+                            "label": "Unallocated",
+                            "type": "Unallocated",
+                            "system": False,
+                            "start_byte": None,
+                        })
+
                 is_ssd = str(dev.get("rota", "1")) == "0"
                 found.append({
                     "device": dev_path,
@@ -667,13 +740,18 @@ class DiskStateStore:
                         return True, f"System/host partition {partition_id} ({p.get('mount_point') or 'OS'}) is protected."
         return False, ""
 
-    def save_snapshot(self, action: str, disk_id: str, partition_id: str = "") -> Optional[str]:
-        """Save pre-operation JSON state snapshot (plus header backup) to snapshots folder."""
+    def save_snapshot(self, action: str, disk_id: str = "", partition_id: str = "") -> Optional[str]:
+        """Save operation-state metadata snapshot (JSON registry only; not raw sector backup)."""
         ts = time.strftime("%Y%m%d_%H%M%S")
         safe_act = "".join(c if c.isalnum() else "_" for c in action)
         snap_path = os.path.join(_snapshots_dir(), f"{ts}_{safe_act}.json")
         try:
             payload = {
+                "snapshot_type": "operation_state_metadata",
+                "description": (
+                    "DiskMan operation-state metadata snapshot (application disk registry only; "
+                    "does not capture raw disk sectors or filesystem contents)."
+                ),
                 "timestamp": ts,
                 "action": action,
                 "disk_id": disk_id,
@@ -693,14 +771,16 @@ class DiskStateStore:
                     pass
             return snap_path
         except OSError as exc:
-            logger.warning("Snapshot creation failed: %s", exc)
+            logger.warning("Operation-state snapshot creation failed: %s", exc)
             return None
 
     def get_image_path_for_disk(self, disk_id: str) -> Optional[str]:
-        for d in self._state.get("managed_disks", []):
-            if d["device"] == disk_id or d["name"] == disk_id:
-                return d.get("image_path")
-        return None
+        disk, _, _, ambiguous = self.resolve_target(disk_id, disk_id)
+        if ambiguous or not disk:
+            return None
+        if disk.get("is_physical") or disk.get("is_host_protected"):
+            return None
+        return disk.get("image_path")
 
     def get_deleted_partitions(self, disk_id: str = None) -> List[Dict]:
         deleted = self._state.get("deleted_partitions", [])
@@ -708,32 +788,74 @@ class DiskStateStore:
             return [d for d in deleted if d.get("disk_id") == disk_id]
         return list(deleted)
 
-    def _find_disk_and_partition(self, disk_id: str, partition_id: str):
-        for d in self._state.get("managed_disks", []):
-            if disk_id and d["device"] != disk_id and not any(p.get("device") == partition_id for p in d["partitions"]):
-                continue
-            for i, p in enumerate(d["partitions"]):
-                if p.get("device") == partition_id:
-                    return d, i, p
-            if not partition_id or partition_id == d["device"]:
-                return d, -1, None
-        # Second pass by partition_id alone
-        for d in self._state.get("managed_disks", []):
-            for i, p in enumerate(d["partitions"]):
-                if p.get("device") == partition_id:
-                    return d, i, p
-        return None, -1, None
+    def resolve_target(
+        self,
+        disk_id: str,
+        partition_id: str = "",
+        include_discovered: bool = True,
+    ) -> Tuple[Optional[Dict], int, Optional[Dict], bool]:
+        """Authoritative lookup across managed images and live discovered disks.
 
-    def get_disk(self, disk_id: str) -> Optional[Dict]:
-        """Look up a managed disk entry by device ID or display name."""
-        for d in self._state.get("managed_disks", []):
-            if d.get("device") == disk_id or d.get("name") == disk_id:
-                return d
-        return None
+        Returns ``(disk_dict, partition_index, partition_dict, is_ambiguous)``.
+        """
+        managed = list(self._state.get("managed_disks", []))
+        if include_discovered:
+            seen_ids = {d.get("device") for d in managed}
+            all_disks = managed + [
+                d for d in self.get_all_non_wmi_disks() if d.get("device") not in seen_ids
+            ]
+        else:
+            all_disks = managed
 
-    def find_partition(self, partition_id: str) -> Tuple[Optional[Dict], Optional[Dict]]:
+        # 1. Exact disk match when disk_id is provided
+        if disk_id:
+            for d in all_disks:
+                if d.get("device") == disk_id or d.get("name") == disk_id:
+                    if not partition_id or partition_id in (d.get("device"), "Disk"):
+                        return d, -1, None, False
+                    part_matches = [
+                        (i, p) for i, p in enumerate(d.get("partitions", []))
+                        if p.get("device") == partition_id
+                    ]
+                    if len(part_matches) > 1 and partition_id != "Unallocated":
+                        return d, part_matches[0][0], part_matches[0][1], True
+                    if len(part_matches) >= 1:
+                        return d, part_matches[0][0], part_matches[0][1], False
+
+        # 2. Match partition_id across authoritative registry (detect duplicates across disks)
+        if partition_id:
+            cross_matches: List[Tuple[Dict, int, Dict]] = []
+            for d in all_disks:
+                for i, p in enumerate(d.get("partitions", [])):
+                    if p.get("device") == partition_id:
+                        cross_matches.append((d, i, p))
+            if len(cross_matches) > 1:
+                return cross_matches[0][0], cross_matches[0][1], cross_matches[0][2], True
+            if len(cross_matches) == 1:
+                return cross_matches[0][0], cross_matches[0][1], cross_matches[0][2], False
+
+        return None, -1, None, False
+
+    def _find_disk_and_partition(
+        self, disk_id: str, partition_id: str, include_discovered: bool = True
+    ) -> Tuple[Optional[Dict], int, Optional[Dict]]:
+        disk, p_idx, part, ambiguous = self.resolve_target(
+            disk_id, partition_id, include_discovered=include_discovered
+        )
+        if ambiguous:
+            return disk, p_idx, part
+        return disk, p_idx, part
+
+    def get_disk(self, disk_id: str, include_discovered: bool = True) -> Optional[Dict]:
+        """Look up a disk entry across managed and discovered disks by device ID or name."""
+        disk, _, _, _ = self.resolve_target(disk_id, "", include_discovered=include_discovered)
+        return disk
+
+    def find_partition(
+        self, partition_id: str, include_discovered: bool = True
+    ) -> Tuple[Optional[Dict], Optional[Dict]]:
         """Look up (disk_dict, partition_dict) by partition device ID."""
-        disk, _, part = self._find_disk_and_partition("", partition_id)
+        disk, _, part, _ = self.resolve_target("", partition_id, include_discovered=include_discovered)
         return disk, part
 
     def _consolidate_unallocated(self, disk: Dict):
@@ -820,7 +942,7 @@ class DiskStateStore:
                     logger.warning("Blocked action '%s' on protected target %s / %s", action, t_disk, t_part)
                     return False
 
-        disk, p_idx, part = self._find_disk_and_partition(disk_id, partition_id)
+        disk, p_idx, part = self._find_disk_and_partition(disk_id, partition_id, include_discovered=False)
         if disk is None and action not in {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS"}:
             return False
 

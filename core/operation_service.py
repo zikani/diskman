@@ -8,9 +8,11 @@ import time
 import uuid
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .disk_engine import DiskEngine
 from .disk_store import DiskStateStore
 from .models import FileSystem
 from .settings_service import SettingsService
+from .operations.base_operation import OperationResult
 from .operations.disk_ops import (
     CloneDiskOperation,
     ConvertDiskOperation,
@@ -137,14 +139,33 @@ class OperationService:
         queued_ops: List[QueuedOperation],
         status_callback: Optional[Callable[[str, bool], None]] = None,
         progress_callback: Optional[Callable[[str, float], None]] = None,
+        stop_on_error: bool = False,
     ) -> List[dict]:
         results = []
         store = DiskStateStore.get_instance()
         settings = SettingsService()
         take_snapshots = bool(settings.get("pre_operation_snapshots", True))
+        halted_on_error = False
 
         for index, queued in enumerate(queued_ops, start=1):
             started_at = time.time()
+            if halted_on_error:
+                result = {
+                    "operation_id": queued.operation_id,
+                    "success": False,
+                    "operation_success": False,
+                    "reconciled": False,
+                    "reconciliation_required": False,
+                    "message": f"Skipped due to prior failure: {queued.summary()}",
+                    "action": queued.action,
+                    "status": "skipped",
+                    "started_at": started_at,
+                    "ended_at": time.time(),
+                }
+                queued.status = "skipped"
+                results.append(result)
+                continue
+
             queued.status = "running"
             if status_callback:
                 status_callback(
@@ -156,6 +177,9 @@ class OperationService:
                 result = {
                     "operation_id": queued.operation_id,
                     "success": False,
+                    "operation_success": False,
+                    "reconciled": False,
+                    "reconciliation_required": False,
                     "message": f"Blocked in safe mode: {queued.summary()}",
                     "action": queued.action,
                     "status": "failed",
@@ -166,6 +190,8 @@ class OperationService:
                 queued.status = "failed"
                 if status_callback:
                     status_callback(result["message"], True)
+                if stop_on_error:
+                    halted_on_error = True
                 continue
 
             if queued.action in self.destructive_actions or queued.action in {"Change Drive Letter", "Hide Partition"}:
@@ -175,15 +201,32 @@ class OperationService:
                     else [(queued.disk_id, queued.partition_id)]
                 )
                 blocked_msg = ""
+                if not check_targets:
+                    blocked_msg = f"Blocked {queued.action}: missing target device specification."
                 for t_disk, t_part in check_targets:
                     is_prot, prot_msg = store.is_protected_target(t_disk, t_part)
                     if is_prot:
                         blocked_msg = f"Blocked destructive action on protected volume: {prot_msg}"
                         break
-                    disk_obj, _, _ = store._find_disk_and_partition(t_disk, t_part)
+                    disk_obj, _, part_obj, ambiguous = store.resolve_target(t_disk, t_part)
+                    if ambiguous:
+                        blocked_msg = f"Ambiguous target partition '{t_part}'; multiple disks share that identifier."
+                        break
+                    if disk_obj is None:
+                        if DiskEngine.is_physical_device(t_disk) or DiskEngine.is_physical_device(t_part):
+                            blocked_msg = f"Blocked destructive action on unconfirmed/unregistered physical device {t_disk or t_part}."
+                        else:
+                            blocked_msg = f"Blocked {queued.action}: target '{t_disk or t_part}' could not be resolved in device registry."
+                        break
+                    is_whole_disk_op = queued.action in {
+                        "Delete All", "Wipe Disk", "Initialize Disk", "Convert Disk",
+                        "Rebuild MBR", "Clone Disk", "Clone/Migrate", "Clone/Migrate OS",
+                    }
+                    if not is_whole_disk_op and t_part and t_part not in (disk_obj.get("device"), "Disk", "Unallocated") and part_obj is None:
+                        blocked_msg = f"Blocked {queued.action}: partition '{t_part}' was not found on {disk_obj.get('device')}."
+                        break
                     if (
                         queued.action in self.destructive_actions
-                        and disk_obj
                         and disk_obj.get("is_physical")
                         and not (queued.params or {}).get("confirm_physical")
                     ):
@@ -193,6 +236,9 @@ class OperationService:
                     result = {
                         "operation_id": queued.operation_id,
                         "success": False,
+                        "operation_success": False,
+                        "reconciled": False,
+                        "reconciliation_required": False,
                         "message": blocked_msg,
                         "action": queued.action,
                         "status": "failed",
@@ -203,12 +249,17 @@ class OperationService:
                     queued.status = "failed"
                     if status_callback:
                         status_callback(result["message"], True)
+                    if stop_on_error:
+                        halted_on_error = True
                     continue
 
             if queued.action == "Format Partition" and queued.partition_type == "Unallocated":
                 result = {
                     "operation_id": queued.operation_id,
                     "success": False,
+                    "operation_success": False,
+                    "reconciled": False,
+                    "reconciliation_required": False,
                     "message": f"Cannot format unallocated space: {queued.summary()}",
                     "action": queued.action,
                     "status": "failed",
@@ -219,6 +270,8 @@ class OperationService:
                 queued.status = "failed"
                 if status_callback:
                     status_callback(result["message"], True)
+                if stop_on_error:
+                    halted_on_error = True
                 continue
 
             operation = self._build_operation(queued)
@@ -226,6 +279,9 @@ class OperationService:
                 result = {
                     "operation_id": queued.operation_id,
                     "success": False,
+                    "operation_success": False,
+                    "reconciled": False,
+                    "reconciliation_required": False,
                     "message": f"Unsupported operation: {queued.action}",
                     "action": queued.action,
                     "status": "failed",
@@ -236,6 +292,8 @@ class OperationService:
                 queued.status = "failed"
                 if status_callback:
                     status_callback(result["message"], True)
+                if stop_on_error:
+                    halted_on_error = True
                 continue
 
             if take_snapshots and not self.safe_mode and queued.action in (
@@ -250,33 +308,76 @@ class OperationService:
 
             operation.on_progress(_on_prog)
             self._active_operation = operation
-            operation_result = operation.execute()
-            self._active_operation = None
+            try:
+                operation_result = operation.execute()
+                if operation_result is None:
+                    operation_result = OperationResult(
+                        success=False,
+                        message=f"{queued.action} returned no result.",
+                    )
+            except Exception as exc:
+                operation_result = OperationResult(
+                    success=False,
+                    message=f"{queued.action} failed with unexpected error: {exc}",
+                    error=exc,
+                )
+            finally:
+                self._active_operation = None
 
             mutated = False
+            reconciliation_required = False
             if operation_result.success and not self.safe_mode:
-                mutated = bool(store.apply_operation_mutation(
-                    queued.action,
-                    queued.disk_id,
-                    queued.partition_id,
-                    queued.params or {},
-                    operation_result.data or {},
-                ))
+                try:
+                    mutated = bool(store.apply_operation_mutation(
+                        queued.action,
+                        queued.disk_id,
+                        queued.partition_id,
+                        queued.params or {},
+                        operation_result.data or {},
+                    ))
+                except Exception:
+                    mutated = False
+                if not mutated:
+                    reconciliation_required = True
+                    store.reload()
+                    store.get_all_non_wmi_disks()
 
             ended_at = time.time()
+            if not operation_result.success:
+                final_status = "failed"
+                final_msg = operation_result.message
+                if status_callback:
+                    status_callback(final_msg, True)
+                if stop_on_error:
+                    halted_on_error = True
+            elif reconciliation_required:
+                final_status = "completed_reconciliation_required"
+                final_msg = (
+                    f"{operation_result.message} "
+                    "(completed, reconciliation required — device state refreshed)"
+                )
+                if status_callback:
+                    status_callback(final_msg, True)
+            else:
+                final_status = "success"
+                final_msg = operation_result.message
+
             result = {
                 "operation_id": queued.operation_id,
-                "success": operation_result.success,
-                "message": operation_result.message,
+                "success": bool(operation_result.success),
+                "operation_success": bool(operation_result.success),
+                "reconciled": bool(mutated) if not self.safe_mode else bool(operation_result.success),
+                "reconciliation_required": reconciliation_required,
+                "message": final_msg,
                 "action": queued.action,
-                "status": "success" if operation_result.success else "failed",
+                "status": final_status,
                 "started_at": started_at,
                 "ended_at": ended_at,
                 "duration_ms": int((ended_at - started_at) * 1000),
                 "data": operation_result.data or {},
                 "mutated": mutated,
             }
-            queued.status = result["status"]
+            queued.status = final_status
             results.append(result)
         return results
 

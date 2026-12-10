@@ -7,7 +7,6 @@ volume locking, partitioning/formatting/resizing, USB boot flashing, and bcdboot
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import json
 import logging
 import os
@@ -22,7 +21,14 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.linux_disk_engine import LinuxDiskEngine, SECTOR_SIZE, TelemetryProbeResult
-from core.utils import dismount_and_lock_volume, get_logical_drives_mask, get_windows_cluster_size, is_admin, unlock_volume
+from core.utils import (
+    dismount_and_lock_volume,
+    get_logical_drives_mask,
+    get_windows_cluster_size,
+    is_admin,
+    mark_file_sparse,
+    unlock_volume,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -826,6 +832,7 @@ class WindowsDiskEngine:
         # Cross-platform sparse Fixed VHD image with valid MBR/GPT + VHD conectix footer
         aligned_sz = max(16 * 1024 * 1024, (int(size_bytes) // SECTOR_SIZE) * SECTOR_SIZE)
         with open(vhd_path, "wb") as fh:
+            mark_file_sparse(fh)
             fh.seek(aligned_sz)
             fh.write(cls.build_fixed_vhd_footer(aligned_sz))
         return True, f"Created sparse virtual VHD container ({vhd_path})."
@@ -876,6 +883,9 @@ class WindowsDiskEngine:
 
         if platform.system() != "Windows":
             return False, "Windows volume formatting requires Windows host or VHD image target."
+        is_prot, prot_msg = cls.is_protected_windows_target("", target)
+        if is_prot:
+            return False, prot_msg
         if not cls.is_admin():
             return False, "Administrator privileges required to format physical Windows volumes."
 
@@ -1002,6 +1012,9 @@ class WindowsDiskEngine:
 
         if platform.system() != "Windows":
             return False, "Windows physical partition-table conversion requires Windows host."
+        is_prot, prot_msg = cls.is_protected_windows_target(disk_id, "")
+        if is_prot:
+            return False, prot_msg
         if not cls.is_admin():
             return False, "Administrator privileges required for Windows disk conversion."
 
@@ -1182,7 +1195,6 @@ class WindowsDiskEngine:
                 f"({used_needed / 1024**3:.1f} GB)."
             ), {}
 
-        dst_img = (dst_disk or {}).get("image_path", "")
         dst_parts = [p for p in (dst_disk or {}).get("partitions", []) if p.get("type") != "Unallocated"]
         target_letter = next((p.get("device") for p in dst_parts if len(str(p.get("device", ""))) == 2 and str(p.get("device"))[1] == ":"), "D:")
 

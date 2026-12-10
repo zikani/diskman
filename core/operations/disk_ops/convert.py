@@ -1,6 +1,5 @@
 from enum import Enum
 import os
-import struct
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
 

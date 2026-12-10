@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import time
 import platform
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
@@ -39,6 +38,10 @@ class MigrateOSOperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target(self.target_disk_id, "")
+                if is_prot:
+                    raise PermissionError(prot_msg)
             all_disks = store.get_all_non_wmi_disks()
             src_d = next((d for d in all_disks if d.get("device") == self.source_disk_id), None)
             dst_d = next((d for d in all_disks if d.get("device") == self.target_disk_id), None)

@@ -40,6 +40,12 @@ class MergePartitionsOperation(BaseOperation):
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                for check_pid in (self.source_partition_id, self.target_partition_id):
+                    is_prot, prot_msg = store.is_protected_target("", check_pid)
+                    if is_prot:
+                        raise PermissionError(prot_msg)
+
             disk, _, src_p = store._find_disk_and_partition("", self.source_partition_id)
             _, _, dst_p = store._find_disk_and_partition("", self.target_partition_id)
             img_path = disk.get("image_path") if disk else None
@@ -51,9 +57,12 @@ class MergePartitionsOperation(BaseOperation):
             if not safe_mode and is_win_phys:
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition merge")
-                is_prot, prot_msg = store.is_protected_target(disk["device"] if disk else "", self.target_partition_id)
-                if is_prot:
-                    raise PermissionError(prot_msg)
+                for check_pid, meta in ((self.source_partition_id, src_p), (self.target_partition_id, dst_p)):
+                    win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                        disk["device"] if disk else "", check_pid, disk_meta=disk, part_meta=meta
+                    )
+                    if win_prot:
+                        raise PermissionError(win_msg)
                 surviving = self.source_partition_id.replace(":", "").replace("\\", "").strip().upper()
                 partner = self.target_partition_id.replace(":", "").replace("\\", "").strip().upper()
                 if cancelled := self._run_step(0.35, f"Deleting secondary volume {partner} and extending {surviving}..."):

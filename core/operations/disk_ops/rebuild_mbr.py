@@ -26,9 +26,13 @@ class RebuildMBROperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
+                if is_prot:
+                    raise PermissionError(prot_msg)
             disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
-            if (not safe_mode) and img_path and os.path.isfile(img_path):
-                from ...disk_engine import DiskEngine
+            from ...disk_engine import DiskEngine
+            if (not safe_mode) and img_path and os.path.isfile(img_path) and not DiskEngine.is_physical_device(img_path):
                 pt_specs = []
                 total_sz = os.path.getsize(img_path)
                 if disk:

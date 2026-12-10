@@ -29,6 +29,10 @@ class WipeDiskOperation(BaseOperation):
             self._update_status(OperationStatus.RUNNING)
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
+                if is_prot:
+                    raise PermissionError(prot_msg)
             img_path = store.get_image_path_for_disk(self.disk_id)
 
             if cancelled := self._run_step(0.15, f"Preparing {self.method.value} wipe on {self.disk_id}...", 0.06):
@@ -36,8 +40,9 @@ class WipeDiskOperation(BaseOperation):
 
             chunk_count = 8
             wipe_window = 4 * 1024 * 1024
+            from ...disk_engine import DiskEngine
 
-            if (not safe_mode) and img_path and os.path.isfile(img_path):
+            if (not safe_mode) and img_path and os.path.isfile(img_path) and not DiskEngine.is_physical_device(img_path):
                 fsize = min(os.path.getsize(img_path), wipe_window)
                 block_sz = max(4096, fsize // chunk_count)
                 with open(img_path, "r+b") as wf:

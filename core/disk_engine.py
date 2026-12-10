@@ -10,9 +10,7 @@ import platform
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.linux_disk_engine import (
-    EXT_SUPERBLOCK_OFFSET,
     LinuxDiskEngine,
-    SECTOR_SIZE,
     TelemetryProbeResult,
 )
 from core.windows_disk_engine import WindowsDiskEngine
@@ -125,8 +123,19 @@ class DiskEngine:
         offset_bytes: int,
         new_size_bytes: int,
         fs_type: str,
+        new_offset_bytes: Optional[int] = None,
+        label: str = "",
+        cluster_size: int = 4096,
     ) -> Tuple[bool, str]:
-        return LinuxDiskEngine.resize_filesystem_slice(img_path, offset_bytes, new_size_bytes, fs_type)
+        return LinuxDiskEngine.resize_filesystem_slice(
+            img_path,
+            offset_bytes,
+            offset_bytes if new_offset_bytes is None else new_offset_bytes,
+            new_size_bytes,
+            fs_type,
+            label=label,
+            cluster_size=cluster_size,
+        )
 
     @classmethod
     def run_real_benchmark(cls, target_path: str, sample_mb: int = 4) -> Dict[str, Any]:

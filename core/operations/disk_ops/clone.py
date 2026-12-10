@@ -1,6 +1,5 @@
 import hashlib
 import os
-import time
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
 
@@ -32,6 +31,10 @@ class CloneDiskOperation(BaseOperation):
             self._update_status(OperationStatus.RUNNING)
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target(self.target_disk_id, "")
+                if is_prot:
+                    raise PermissionError(prot_msg)
 
             if cancelled := self._run_step(0.10, f"Inspecting source disk {self.source_disk_id}...", 0.06):
                 return cancelled
@@ -44,8 +47,9 @@ class CloneDiskOperation(BaseOperation):
             src_hash = hashlib.sha256()
             bytes_copied = 0
             chunk_count = 10
+            from ...disk_engine import DiskEngine
 
-            if (not safe_mode) and src_img and dst_img and os.path.isfile(src_img) and os.path.isfile(dst_img):
+            if (not safe_mode) and src_img and dst_img and os.path.isfile(src_img) and os.path.isfile(dst_img) and not DiskEngine.is_physical_device(dst_img):
                 copy_window = min(os.path.getsize(src_img), os.path.getsize(dst_img), 8 * 1024 * 1024)
                 block_sz = max(4096, copy_window // chunk_count)
                 with open(src_img, "rb") as rf, open(dst_img, "r+b") as wf:

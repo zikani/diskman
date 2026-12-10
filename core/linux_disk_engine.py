@@ -236,7 +236,7 @@ class LinuxDiskEngine:
                 }
 
         # 4. Mounted directory via statvfs
-        if os.path.isdir(target_path):
+        if os.path.isdir(target_path) and hasattr(os, "statvfs"):
             try:
                 st = os.statvfs(target_path)
                 return {
@@ -247,7 +247,7 @@ class LinuxDiskEngine:
                     "alignment_offset": 0,
                     "reason": "statvfs",
                 }
-            except OSError as exc:
+            except (OSError, AttributeError) as exc:
                 return {
                     "available": False,
                     "elevation_required": False,
@@ -297,16 +297,17 @@ class LinuxDiskEngine:
 
         # Mounted directory path -> query live statvfs and try mapping to block device
         if os.path.isdir(target_path):
-            try:
-                st = os.statvfs(target_path)
-                result["total_bytes"] = st.f_blocks * st.f_frsize
-                result["free_bytes"] = st.f_bavail * st.f_frsize
-                result["cluster_size_bytes"] = st.f_bsize or st.f_frsize
-                result["filesystem_status"] = "Mounted (Active)"
-                result["available"] = True
-                result["reason"] = "statvfs"
-            except OSError as exc:
-                result["reason"] = str(exc)
+            if hasattr(os, "statvfs"):
+                try:
+                    st = os.statvfs(target_path)
+                    result["total_bytes"] = st.f_blocks * st.f_frsize
+                    result["free_bytes"] = st.f_bavail * st.f_frsize
+                    result["cluster_size_bytes"] = st.f_bsize or st.f_frsize
+                    result["filesystem_status"] = "Mounted (Active)"
+                    result["available"] = True
+                    result["reason"] = "statvfs"
+                except (OSError, AttributeError) as exc:
+                    result["reason"] = str(exc)
 
             # Check /proc/mounts for underlying device
             dev_node = cls._mountpoint_to_device(target_path)
@@ -520,17 +521,20 @@ class LinuxDiskEngine:
     @staticmethod
     def _ensure_sparse_file(img_path: str, size_bytes: int) -> None:
         """Ensure regular backing image exists and is extended cleanly (sparse-friendly)."""
+        from core.utils import mark_file_sparse
         parent = os.path.dirname(img_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         min_bytes = max(int(size_bytes), 2 * 1024 * 1024)
         if not os.path.exists(img_path):
             with open(img_path, "wb") as fh:
+                mark_file_sparse(fh)
                 fh.truncate(min_bytes)
         else:
             cur = os.path.getsize(img_path)
             if cur < min_bytes:
                 with open(img_path, "r+b") as fh:
+                    mark_file_sparse(fh)
                     fh.truncate(min_bytes)
 
     @classmethod

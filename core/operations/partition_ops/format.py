@@ -2,7 +2,6 @@ import logging
 import os
 import platform
 import shutil
-import subprocess
 from ...models import FileSystem
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...utils import is_admin

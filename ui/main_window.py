@@ -1,5 +1,4 @@
 import sys
-import math
 import os
 import json
 import logging
@@ -14,13 +13,14 @@ from PyQt5.QtWidgets import (
     QPushButton, QLabel, QFrame, QComboBox, QSizePolicy, QScrollArea,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
     QStatusBar, QProgressBar, QDialog, QRadioButton,
-    QButtonGroup, QGridLayout, QFileDialog
+    QButtonGroup, QGridLayout
 )
-from PyQt5.QtCore import Qt, QSize, QRect, QTimer, QThread, pyqtSignal, QCoreApplication, QT_VERSION_STR, PYQT_VERSION_STR
-from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QFont, QFontMetrics, QIcon, QPixmap
+from PyQt5.QtCore import Qt, QSize, QRect, QTimer, QThread, pyqtSignal, QT_VERSION_STR, PYQT_VERSION_STR
+from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QFont, QFontMetrics
 
 from core.toolkit import ToolkitService
 from core.disk_engine import DiskEngine
+from core.models import FileSystem
 from core.operation_service import OperationService
 from core.partition_manager_service import PartitionManagerService
 from core.performance_service import PerformanceService
@@ -28,6 +28,7 @@ from core.settings_service import SettingsService
 from core.disk_store import DiskStateStore
 from core.utils import run_as_admin
 from core.operations.disk_ops import ConvertDiskOperation, RebuildMBROperation
+from core.operations.disk_ops.convert import PartitionTableType
 from core.operations.partition_ops import FormatPartitionOperation
 from .disk_utils import DiskManager, DiskInfo
 from .theme import apply_theme, get_theme_tokens
@@ -252,7 +253,6 @@ class DiskPartition(QFrame):
         painter.drawRect(rect.x(), rect.y(), used_width, rect.height())
         font = QFont("Arial", 9)
         painter.setFont(font)
-        fm = QFontMetrics(font)
         brightness = sum(int(self.color[i:i+2], 16) for i in (1, 3, 5)) / 3
         text_color = "#ffffff" if brightness < 128 else "#000000"
         painter.setPen(QPen(QColor(text_color)))
@@ -1428,10 +1428,16 @@ class PartitionManagerPage(QWidget):
     def _on_operations_finished(self, queued_operations: list, results: list):
         queued_count = len(queued_operations)
         failures = [result for result in results if not result["success"]]
+        reconcil_needed = [result for result in results if result.get("reconciliation_required")]
         if failures:
             self.update_status(
                 f"Applied {queued_count - len(failures)}/{queued_count} operations. {len(failures)} failed.",
                 error=True
+            )
+        elif reconcil_needed:
+            self.update_status(
+                f"Completed {queued_count} operation(s); device reconciliation required ({len(reconcil_needed)}) — view refreshed.",
+                error=True,
             )
         else:
             self.update_status(f"Successfully applied {queued_count} operation(s)!")
@@ -1551,10 +1557,9 @@ class PerformancePage(QWidget):
             ).exec_()
             self._update_data()
         else:
-            import platform as _plat
             hint = (
                 "Launch DiskMan as Administrator (UAC)"
-                if _plat.system() == "Windows"
+                if platform.system() == "Windows"
                 else "Launch DiskMan with sudo or pkexec"
             )
             CustomMessageBox(
@@ -2376,8 +2381,13 @@ class SettingsPage(QWidget):
         l1 = QVBoxLayout(c1)
         l1.setContentsMargins(14, 12, 14, 12)
         l1.setSpacing(8)
-        l1.addWidget(self._section("Snapshots & Backup"))
-        l1.addWidget(self._toggle_row("pre_operation_snapshots", "Enable pre-operation snapshots", "Create metadata snapshot before destructive actions", True))
+        l1.addWidget(self._section("Operation-State Snapshots & Backup"))
+        l1.addWidget(self._toggle_row(
+            "pre_operation_snapshots",
+            "Enable operation-state snapshots",
+            "Save JSON metadata snapshot of DiskMan registry before destructive actions (metadata only; not sector/file backup)",
+            True,
+        ))
         l1.addWidget(self._toggle_row("compress_backups", "Compress partition images", "Reduce image footprint during backup", True))
         default_dir = self.settings_service.get("backup_destination", "")
         opts = [o for o in [default_dir, "Local Drive", "External USB", "Network Share"] if o]
@@ -2455,10 +2465,29 @@ class _ConverterWorker(QThread):
 
     def run(self):
         store = DiskStateStore.get_instance()
+        is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
+        if is_prot:
+            self.finished.emit({"success": False, "message": prot_msg})
+            return
+        disk_resolved, _, _, ambiguous = store.resolve_target(self.disk_id, "")
+        if ambiguous or disk_resolved is None:
+            self.finished.emit({
+                "success": False,
+                "message": f"Target disk '{self.disk_id}' could not be resolved unambiguously.",
+            })
+            return
+        if disk_resolved.get("is_physical") and not self.confirm_physical:
+            self.finished.emit({
+                "success": False,
+                "message": f"Physical drive protection active for {self.disk_id}; explicit confirmation required.",
+            })
+            return
+
         if (self.src, self.dst) == ("MBR", "MBR✓"):
             op = RebuildMBROperation(self.disk_id)
         elif self.src in {"MBR", "GPT", "DYN", "BSC"} and self.dst in {"MBR", "GPT", "DYN", "BSC"}:
-            op = ConvertDiskOperation(self.disk_id, self.src.lower(), self.dst.lower())
+            target_pt = PartitionTableType.GPT if self.dst.upper() == "GPT" else PartitionTableType.MBR
+            op = ConvertDiskOperation(self.disk_id, target_pt)
         else:
             part_label = None
             if self.disk_obj:
@@ -2472,7 +2501,14 @@ class _ConverterWorker(QThread):
                     "message": f"No eligible partition found on {self.disk_id} to convert to {self.dst}.",
                 })
                 return
-            op = FormatPartitionOperation(self.disk_id, part_label, self.dst, quick=True)
+            fs_map = {
+                "FAT32": FileSystem.FAT32,
+                "NTFS": FileSystem.NTFS,
+                "EXFAT": FileSystem.EXFAT,
+                "EXT4": FileSystem.EXT4,
+            }
+            fs_enum = fs_map.get(self.dst.upper(), FileSystem.NTFS)
+            op = FormatPartitionOperation(part_label, fs_enum, quick_format=True)
 
         op.on_progress(
             lambda p: self.progressUpdated.emit(
@@ -2482,7 +2518,7 @@ class _ConverterWorker(QThread):
         )
         res = op.execute()
         if res.success and getattr(op, "operation_name", "") != "Rebuild MBR":
-            store.save_snapshot(f"conv-{self.disk_id}")
+            store.save_snapshot(f"conv-{self.src}-to-{self.dst}", disk_id=self.disk_id)
         self.finished.emit({
             "success": bool(res.success),
             "message": res.message,
@@ -2573,7 +2609,9 @@ class DiskConverterPage(QWidget):
         cols.addLayout(right_col, 1)
         root.addLayout(cols, 1)
 
-        self._conversion_group.buttonClicked[int].connect(self._update_converter_stats)
+        self._conversion_group.buttonClicked.connect(
+            lambda btn: self._update_converter_stats(self._conversion_group.id(btn))
+        )
         self._update_converter_stats(0)
 
         action_bar = QFrame()
@@ -2770,10 +2808,11 @@ class DiskConverterPage(QWidget):
             CustomMessageBox("No Disk Selected", "Select a target disk before converting.", self).exec_()
             return
         disk_obj = next((d for d in self._disks if d.device == disk_id), None)
-        if DiskStateStore.get_instance().is_protected_target(disk_id):
+        is_prot, prot_reason = DiskStateStore.get_instance().is_protected_target(disk_id)
+        if is_prot:
             CustomMessageBox(
                 "Protected System Drive",
-                f"{disk_id} contains protected OS or boot partitions and cannot be converted in-place.",
+                prot_reason or f"{disk_id} contains protected OS or boot partitions and cannot be converted in-place.",
                 self,
             ).exec_()
             return

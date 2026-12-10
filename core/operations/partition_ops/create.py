@@ -1,10 +1,7 @@
 import logging
 import time
 import platform
-import subprocess
-import shutil
 import os
-import tempfile
 from ...models import FileSystem
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...utils import is_admin
@@ -45,6 +42,10 @@ class CreatePartitionOperation(BaseOperation):
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
+                if is_prot:
+                    raise PermissionError(prot_msg)
             disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
             img_path = store.get_image_path_for_disk(self.disk_id)
             is_win_phys = (

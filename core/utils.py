@@ -333,6 +333,23 @@ def unlock_volume(handle: int) -> bool:
         logger.error(f"Error unlocking volume handle {handle}: {e}")
         return False
 
+def mark_file_sparse(file_obj) -> bool:
+    """Mark an open file handle as sparse on Windows NTFS via FSCTL_SET_SPARSE."""
+    if platform.system() != 'Windows':
+        return True
+    try:
+        msvcrt = __import__("msvcrt")
+        handle = msvcrt.get_osfhandle(file_obj.fileno())
+        bytes_ret = ctypes.c_ulong(0)
+        # FSCTL_SET_SPARSE = 0x000900C4
+        return bool(ctypes.windll.kernel32.DeviceIoControl(
+            handle, 0x000900C4, None, 0, None, 0, ctypes.byref(bytes_ret), None
+        ))
+    except Exception as exc:
+        logger.debug("FSCTL_SET_SPARSE skipped: %s", exc)
+        return False
+
+
 def get_system_info() -> Dict[str, Any]:
     """Get system information."""
     return {

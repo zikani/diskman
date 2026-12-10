@@ -42,15 +42,31 @@ class TestDiskStoreAndOperations(unittest.TestCase):
         self.assertIsNone(self.store.get_disk(disk["device"]))
 
     def test_host_protection_blocks_destructive_operation_on_root(self):
-        protected, reason = self.store.is_protected_target("Disk0", "C:")
-        self.assertTrue(protected)
+        from unittest.mock import patch
+
+        all_disks = self.store.get_all_non_wmi_disks()
+        host_disk = next(
+            (
+                d for d in all_disks
+                if d.get("is_host_protected") or any(p.get("system") for p in d.get("partitions", []))
+            ),
+            None,
+        )
+        self.assertIsNotNone(host_disk, "Expected a discovered host-protected OS disk")
+        host_part = next(
+            (p for p in host_disk.get("partitions", []) if p.get("system") or p.get("mount_point") in ("/", "\\", "C:\\")),
+            host_disk["partitions"][0],
+        )
+
+        protected, reason = self.store.is_protected_target(host_disk["device"], host_part["device"])
+        self.assertTrue(protected, f"Expected host root {host_disk['device']} / {host_part['device']} to be protected")
         self.assertIn("protected", reason.lower())
 
         svc = OperationService(safe_mode=False)
         op = svc.create_queued_operation(
-            action="Format",
-            disk_id="Disk0",
-            partition_id="C:",
+            action="Format Partition",
+            disk_id=host_disk["device"],
+            partition_id=host_part["device"],
             partition_type="Primary",
             params={"fs_type": "EXT4", "label": "Root"},
         )
@@ -58,6 +74,26 @@ class TestDiskStoreAndOperations(unittest.TestCase):
         self.assertEqual(len(res), 1)
         self.assertFalse(res[0]["success"])
         self.assertIn("protected", res[0]["message"].lower())
+
+        # Deterministic fake Linux root inventory + negative control on non-system workspace disk
+        fake_linux_root = {
+            "device": "/dev/nvme0n1",
+            "name": "Linux System NVMe",
+            "is_host_protected": True,
+            "is_physical": True,
+            "partitions": [
+                {"device": "/dev/nvme0n1p2", "mount_point": "/", "system": True, "type": "Primary"}
+            ],
+        }
+        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[fake_linux_root]):
+            prot_linux, msg_linux = self.store.is_protected_target("/dev/nvme0n1", "/dev/nvme0n1p2")
+        self.assertTrue(prot_linux)
+        self.assertIn("protected", msg_linux.lower())
+
+        ws_disk = self.store.attach_virtual_disk("NonSystemData", size_gb=8.0, pt_table="GPT")
+        ws_part = ws_disk["partitions"][0]["device"]
+        ws_prot, _ = self.store.is_protected_target(ws_disk["device"], ws_part)
+        self.assertFalse(ws_prot)
 
     def test_pre_operation_snapshot_recorded_on_virtual_disk_op(self):
         disk = self.store.attach_virtual_disk("SnapDrive", size_gb=12.0, pt_table="GPT")
@@ -80,6 +116,7 @@ class TestDiskStoreAndOperations(unittest.TestCase):
         self.assertGreaterEqual(len(snaps), 1)
         with open(os.path.join(snap_dir, snaps[0]), "r", encoding="utf-8") as f:
             payload = json.load(f)
+        self.assertEqual(payload.get("snapshot_type"), "operation_state_metadata")
         self.assertIn("state", payload)
         self.assertIn("managed_disks", payload["state"])
 

@@ -2,8 +2,6 @@ import logging
 import os
 import platform
 import shutil
-import subprocess
-import tempfile
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...utils import is_admin
 from ...disk_store import DiskStateStore

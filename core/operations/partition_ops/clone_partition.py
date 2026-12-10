@@ -37,6 +37,10 @@ class ClonePartitionOperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target("", self.target_partition_id)
+                if is_prot:
+                    raise PermissionError(prot_msg)
             _, _, src_p = store._find_disk_and_partition("", self.source_partition_id)
             _, _, dst_p = store._find_disk_and_partition("", self.target_partition_id)
             if (not safe_mode) and src_p and dst_p:

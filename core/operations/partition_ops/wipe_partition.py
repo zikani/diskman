@@ -31,6 +31,9 @@ class WipePartitionOperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
+            is_prot, prot_msg = store.is_protected_target("", self.partition_id)
+            if not safe_mode and is_prot:
+                raise PermissionError(prot_msg)
             disk, _, part = store._find_disk_and_partition("", self.partition_id)
             img_path = disk.get("image_path") if disk else None
 

@@ -71,17 +71,47 @@ class TestOperationLifecycle(unittest.TestCase):
         self.assertIn("resized/moved", results[0]["message"])
 
     def test_clone_queue_requires_target_disk_from_params(self):
-        service = OperationService(safe_mode=False)
-        queued = service.create_queued_operation(
-            action="Clone/Migrate",
-            disk_id="Disk0",
-            partition_id="C:",
-            partition_type="Primary",
-            params={"target_disk_id": "Disk1", "verify": True}
-        )
-        results = service.execute_queue([queued])
-        self.assertTrue(results[0]["success"])
-        self.assertIn("cloned disk Disk0 to Disk1", results[0]["message"])
+        import os
+        import tempfile
+        from core.disk_store import DiskStateStore
+
+        prev_dir = os.environ.get("DISKMAN_DATA_DIR")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["DISKMAN_DATA_DIR"] = tmpdir
+            DiskStateStore._instance = None
+            try:
+                store = DiskStateStore.get_instance()
+                src_disk = store.attach_virtual_disk("CloneSrc", size_gb=8.0, pt_table="GPT")
+                dst_disk = store.attach_virtual_disk("CloneDst", size_gb=8.0, pt_table="GPT")
+
+                service = OperationService(safe_mode=False)
+                queued = service.create_queued_operation(
+                    action="Clone/Migrate",
+                    disk_id=src_disk["device"],
+                    partition_id=src_disk["partitions"][0]["device"],
+                    partition_type="Primary",
+                    params={"target_disk_id": dst_disk["device"], "verify": True}
+                )
+                results = service.execute_queue([queued])
+                self.assertTrue(results[0]["success"], results[0]["message"])
+                self.assertIn(f"cloned disk {src_disk['device']} to {dst_disk['device']}", results[0]["message"])
+
+                unregistered = service.create_queued_operation(
+                    action="Clone/Migrate",
+                    disk_id=src_disk["device"],
+                    partition_id=src_disk["partitions"][0]["device"],
+                    partition_type="Primary",
+                    params={"target_disk_id": "DiskGhostUnregistered", "verify": True}
+                )
+                blocked = service.execute_queue([unregistered])
+                self.assertFalse(blocked[0]["success"])
+                self.assertIn("could not be resolved", blocked[0]["message"].lower())
+            finally:
+                DiskStateStore._instance = None
+                if prev_dir is None:
+                    os.environ.pop("DISKMAN_DATA_DIR", None)
+                else:
+                    os.environ["DISKMAN_DATA_DIR"] = prev_dir
 
     def test_create_partition_requires_positive_size(self):
         operation = CreatePartitionOperation(
