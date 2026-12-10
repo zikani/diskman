@@ -58,17 +58,47 @@ class TestOperationLifecycle(unittest.TestCase):
         self.assertIn("Blocked in safe mode", results[0]["message"])
 
     def test_resize_queue_uses_explicit_new_size(self):
-        service = OperationService(safe_mode=False)
-        queued = service.create_queued_operation(
-            action="Resize/Move",
-            disk_id="Disk0",
-            partition_id="C:",
-            partition_type="Primary",
-            params={"new_size": 5 * 1024**3}
-        )
-        results = service.execute_queue([queued])
-        self.assertTrue(results[0]["success"])
-        self.assertIn("resized/moved", results[0]["message"])
+        import os
+        import tempfile
+        from core.disk_store import DiskStateStore
+
+        prev_dir = os.environ.get("DISKMAN_DATA_DIR")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["DISKMAN_DATA_DIR"] = tmpdir
+            DiskStateStore._instance = None
+            try:
+                store = DiskStateStore.get_instance()
+                vdisk = store.attach_virtual_disk("ResizeTarget", size_gb=12.0, pt_table="GPT")
+                part_id = vdisk["partitions"][0]["device"]
+
+                service = OperationService(safe_mode=False)
+                queued = service.create_queued_operation(
+                    action="Resize/Move",
+                    disk_id=vdisk["device"],
+                    partition_id=part_id,
+                    partition_type="Primary",
+                    params={"new_size": 5 * 1024**3}
+                )
+                results = service.execute_queue([queued])
+                self.assertTrue(results[0]["success"], results[0]["message"])
+                self.assertIn("resized/moved", results[0]["message"])
+
+                blocked = service.create_queued_operation(
+                    action="Resize/Move",
+                    disk_id="Disk0",
+                    partition_id="C:",
+                    partition_type="Primary",
+                    params={"new_size": 5 * 1024**3}
+                )
+                blocked_res = service.execute_queue([blocked])
+                self.assertFalse(blocked_res[0]["success"])
+                self.assertIn("protected", blocked_res[0]["message"].lower())
+            finally:
+                DiskStateStore._instance = None
+                if prev_dir is None:
+                    os.environ.pop("DISKMAN_DATA_DIR", None)
+                else:
+                    os.environ["DISKMAN_DATA_DIR"] = prev_dir
 
     def test_clone_queue_requires_target_disk_from_params(self):
         import os

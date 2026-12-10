@@ -1,8 +1,6 @@
 import logging
 import os
 import platform
-import subprocess
-import tempfile
 from typing import Optional
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...utils import is_admin
@@ -44,7 +42,12 @@ class ResizePartitionOperation(BaseOperation):
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
-            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target("", self.partition_id)
+                if is_prot:
+                    raise PermissionError(prot_msg)
+
+            disk, _, part = store._find_disk_and_partition("", self.partition_id)
             img_path = disk.get("image_path") if disk else ""
             is_win_phys = (
                 platform.system() == 'Windows'
@@ -54,6 +57,14 @@ class ResizePartitionOperation(BaseOperation):
 
             if not safe_mode and is_win_phys:
                 from ...windows_disk_engine import WindowsDiskEngine
+                win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                    disk.get("device", "") if disk else "",
+                    self.partition_id,
+                    disk_meta=disk,
+                    part_meta=part,
+                )
+                if win_prot:
+                    raise PermissionError(win_msg)
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition resize")
                 if self.new_size is not None:

@@ -1,7 +1,5 @@
 import logging
 import os
-import shutil
-import subprocess
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
 
@@ -38,6 +36,8 @@ class CheckFilesystemOperation(BaseOperation):
             mp = part.get("mount_point") if part else None
             if mp and os.path.isdir(mp) and mp not in ("/", "C:\\", "C:/"):
                 for root_dir, _, files in os.walk(mp):
+                    if cancelled := self._check_cancelled():
+                        return cancelled
                     for fn in files:
                         checked_files += 1
                         if not os.access(os.path.join(root_dir, fn), os.R_OK):

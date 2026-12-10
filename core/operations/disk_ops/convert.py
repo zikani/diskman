@@ -1,5 +1,6 @@
 from enum import Enum
 import os
+import platform
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
 
@@ -63,7 +64,6 @@ class ConvertDiskOperation(BaseOperation):
                 ]
 
             if not safe_mode:
-                import platform as _plat
                 from ...disk_engine import DiskEngine
                 if img_path and os.path.isfile(img_path) and not DiskEngine.is_physical_device(img_path):
                     ok, conv_msg = DiskEngine.write_partition_table(
@@ -74,8 +74,13 @@ class ConvertDiskOperation(BaseOperation):
                     )
                     if not ok:
                         raise RuntimeError(conv_msg)
-                elif _plat.system() == "Windows" and (disk is None or disk.get("is_physical", True)):
+                elif platform.system() == "Windows" and (disk is None or disk.get("is_physical", True)):
                     from ...windows_disk_engine import WindowsDiskEngine
+                    win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                        self.disk_id, "", disk_meta=disk
+                    )
+                    if win_prot:
+                        raise PermissionError(win_msg)
                     ok, conv_msg = WindowsDiskEngine.convert_disk_partition_table(
                         self.disk_id,
                         self.target_type.value.upper(),

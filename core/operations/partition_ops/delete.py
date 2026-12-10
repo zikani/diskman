@@ -34,7 +34,7 @@ class DeletePartitionOperation(BaseOperation):
             if not safe_mode and is_prot:
                 raise PermissionError(prot_msg)
 
-            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            disk, _, part = store._find_disk_and_partition("", self.partition_id)
             img_path = disk.get("image_path") if disk else ""
             is_win_phys = (
                 platform.system() == 'Windows'
@@ -44,6 +44,14 @@ class DeletePartitionOperation(BaseOperation):
 
             if not safe_mode and is_win_phys:
                 from ...windows_disk_engine import WindowsDiskEngine
+                win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                    disk["device"] if disk else "",
+                    self.partition_id,
+                    disk_meta=disk,
+                    part_meta=part,
+                )
+                if win_prot:
+                    raise PermissionError(win_msg)
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition deletion")
                 target = self.partition_id.replace(":", "").replace("\\", "").strip().upper()

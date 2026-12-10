@@ -34,7 +34,7 @@ class ChangeDriveLetterOperation(BaseOperation):
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
-            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            disk, _, part = store._find_disk_and_partition("", self.partition_id)
             img_path = disk.get("image_path") if disk else None
             is_win_phys = (
                 platform.system() == 'Windows'
@@ -47,8 +47,18 @@ class ChangeDriveLetterOperation(BaseOperation):
                 is_prot, prot_msg = store.is_protected_target(disk["device"] if disk else "", self.partition_id)
                 if is_prot:
                     raise PermissionError(prot_msg)
-                old_letter = self.partition_id.replace(":", "").replace("\\", "").strip()
+                win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                    disk["device"] if disk else "",
+                    self.partition_id,
+                    disk_meta=disk,
+                    part_meta=part,
+                )
+                if win_prot:
+                    raise PermissionError(win_msg)
                 new_letter = self.new_letter.upper()
+                if f"{new_letter}:" == WindowsDiskEngine.get_system_drive_letter():
+                    raise PermissionError(f"Cannot assign protected OS system letter {new_letter}:.")
+                old_letter = self.partition_id.replace(":", "").replace("\\", "").strip()
                 if cancelled := self._run_step(0.45, f"Assigning {new_letter}: to volume {old_letter}..."):
                     return cancelled
                 dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([

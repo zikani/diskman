@@ -62,11 +62,12 @@ class CloneDiskOperation(BaseOperation):
                         wf.write(data)
                         src_hash.update(data)
                         bytes_copied += len(data)
-                        self._run_step(
+                        if cancelled := self._run_step(
                             0.20 + (0.68 * ((i + 1) / chunk_count)),
                             f"Cloning sectors ({i + 1}/{chunk_count}) — {bytes_copied // 1024} KB",
                             0.05,
-                        )
+                        ):
+                            return cancelled
                     wf.flush()
             else:
                 for i in range(chunk_count):
@@ -89,7 +90,8 @@ class CloneDiskOperation(BaseOperation):
                 if cancelled := self._run_step(0.95, "Verifying target partition signatures...", 0.06):
                     return cancelled
             else:
-                self._run_step(0.95, "Finalizing clone...", 0.04)
+                if cancelled := self._run_step(0.95, "Finalizing clone...", 0.04):
+                    return cancelled
 
             msg = f"Successfully cloned disk {self.source_disk_id} to {self.target_disk_id}"
             if safe_mode:

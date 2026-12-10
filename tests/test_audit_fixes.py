@@ -5,6 +5,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -13,11 +14,17 @@ from PyQt5.QtWidgets import QApplication
 
 from core.disk_store import DiskStateStore
 from core.linux_disk_engine import LinuxDiskEngine
+from core.models import FileSystem
 from core.operation_service import OperationService
 from core.operations.base_operation import BaseOperation, OperationResult
+from core.operations.disk_ops.convert import ConvertDiskOperation, PartitionTableType
 from core.operations.partition_ops.change_drive_letter import ChangeDriveLetterOperation
 from core.operations.partition_ops.change_label import ChangeLabelOperation
+from core.operations.partition_ops.create import CreatePartitionOperation
+from core.operations.partition_ops.delete import DeletePartitionOperation
+from core.operations.partition_ops.format import FormatPartitionOperation
 from core.operations.partition_ops.merge import MergePartitionsOperation
+from core.operations.partition_ops.resize import ResizePartitionOperation
 from core.operations.partition_ops.wipe_partition import WipePartitionOperation
 from core.partition_manager_service import PartitionManagerService
 from core.utils import mark_file_sparse
@@ -461,6 +468,192 @@ class TestAuditFixes(unittest.TestCase):
         self.assertTrue(ok)
         fake_kernel32.DeviceIoControl.assert_called_once()
         self.assertEqual(fake_kernel32.DeviceIoControl.call_args[0][1], 0x000900C4)
+
+    def test_dm01_last_mile_windows_protection_blocks_direct_ops(self):
+        protected_host = {
+            "device": "\\\\.\\PHYSICALDRIVE0",
+            "name": "Windows System Disk",
+            "is_host_protected": True,
+            "is_physical": True,
+            "partitions": [
+                {"device": "C:", "system": True, "mount_point": "C:\\", "type": "Primary"},
+                {"device": "ESP", "type": "EFI System Partition", "gpt_type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"},
+            ],
+        }
+        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[protected_host]), \
+             patch("core.operations.partition_ops.format.platform.system", return_value="Windows"), \
+             patch("core.operations.partition_ops.delete.platform.system", return_value="Windows"), \
+             patch("core.operations.partition_ops.create.platform.system", return_value="Windows"), \
+             patch("core.operations.partition_ops.resize.platform.system", return_value="Windows"), \
+             patch("core.operations.partition_ops.change_label.platform.system", return_value="Windows"), \
+             patch("core.operations.partition_ops.change_drive_letter.platform.system", return_value="Windows"), \
+             patch("core.operations.disk_ops.convert.platform.system", return_value="Windows"), \
+             patch.object(WindowsDiskEngine, "is_admin", return_value=True), \
+             patch.object(WindowsDiskEngine, "run_diskpart_script") as mock_dp, \
+             patch.object(WindowsDiskEngine, "format_volume") as mock_fmt, \
+             patch.object(WindowsDiskEngine, "resize_volume") as mock_rsz, \
+             patch.object(WindowsDiskEngine, "convert_disk_partition_table") as mock_conv:
+            r_fmt = FormatPartitionOperation(partition_id="C:", fs_type=FileSystem.NTFS).execute()
+            r_del = DeletePartitionOperation(partition_id="C:").execute()
+            r_crt = CreatePartitionOperation(disk_id="\\\\.\\PHYSICALDRIVE0", size=64 * 1024**2, fs_type=FileSystem.NTFS).execute()
+            r_rsz = ResizePartitionOperation(partition_id="C:", new_size=32 * 1024**3).execute()
+            r_lbl = ChangeLabelOperation(partition_id="C:", new_label="NEWVOL").execute()
+            r_cnv = ConvertDiskOperation(disk_id="\\\\.\\PHYSICALDRIVE0", target_type=PartitionTableType.MBR).execute()
+            r_dl_to_sys = ChangeDriveLetterOperation(partition_id="G:", new_letter="C").execute()
+            r_dl_from_sys = ChangeDriveLetterOperation(partition_id="C:", new_letter="G").execute()
+            ok_mig, msg_mig, _ = WindowsDiskEngine.migrate_os_windows(
+                {"device": "\\\\.\\PHYSICALDRIVE1", "size_bytes": 128 * 1024**3, "partitions": []},
+                protected_host,
+            )
+
+        self.assertFalse(r_fmt.success)
+        self.assertFalse(r_del.success)
+        self.assertFalse(r_crt.success)
+        self.assertFalse(r_rsz.success)
+        self.assertFalse(r_lbl.success)
+        self.assertFalse(r_cnv.success)
+        self.assertFalse(r_dl_to_sys.success)
+        self.assertFalse(r_dl_from_sys.success)
+        self.assertFalse(ok_mig)
+        self.assertIn("protected", msg_mig.lower())
+        mock_dp.assert_not_called()
+        mock_fmt.assert_not_called()
+        mock_rsz.assert_not_called()
+        mock_conv.assert_not_called()
+
+    def test_dm02_lsblk_mbr_extended_logical_and_overlap_validation(self):
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        fake_lsblk = {
+            "blockdevices": [
+                {
+                    "name": "sdd",
+                    "kname": "sdd",
+                    "start": None,
+                    "size": 40 * gib,
+                    "type": "disk",
+                    "pttype": "dos",
+                    "children": [
+                        {
+                            "name": "sdd1",
+                            "kname": "sdd1",
+                            "start": mib // 512,
+                            "size": 10 * gib,
+                            "type": "part",
+                            "fstype": "ext4",
+                            "parttype": "0x83",
+                        },
+                        # Extended container from 10 GiB + 1 MiB spanning 20 GiB
+                        {
+                            "name": "sdd2",
+                            "kname": "sdd2",
+                            "start": (10 * gib + mib) // 512,
+                            "size": 20 * gib,
+                            "type": "part",
+                            "fstype": None,
+                            "parttype": "0x5",
+                        },
+                        # Logical partition inside extended container
+                        {
+                            "name": "sdd5",
+                            "kname": "sdd5",
+                            "start": (10 * gib + 2 * mib) // 512,
+                            "size": 8 * gib,
+                            "type": "part",
+                            "fstype": "ext4",
+                            "parttype": "0x83",
+                        },
+                        # Overlapping & oversized partition starting 1 GiB inside sdd5 and running past 40 GiB
+                        {
+                            "name": "sdd6",
+                            "kname": "sdd6",
+                            "start": (17 * gib + 2 * mib) // 512,
+                            "size": 30 * gib,
+                            "type": "part",
+                            "fstype": "ext4",
+                            "parttype": "0x83",
+                        },
+                    ],
+                }
+            ]
+        }
+        fake_proc = MagicMock(returncode=0, stdout=json.dumps(fake_lsblk))
+        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \
+             patch("core.disk_store.subprocess.run", return_value=fake_proc):
+            discovered = self.store._discover_lsblk_disks()
+
+        self.assertEqual(len(discovered), 1)
+        parts = {p["device"]: p for p in discovered[0]["partitions"] if p["type"] != "Unallocated"}
+        self.assertNotIn("/dev/sdd2", parts)
+        self.assertEqual(parts["/dev/sdd1"]["type"], "Primary")
+        self.assertEqual(parts["/dev/sdd5"]["type"], "Logical")
+        self.assertFalse(parts["/dev/sdd5"]["geometry_overlap"])
+        self.assertTrue(parts["/dev/sdd6"]["geometry_overlap"])
+        self.assertEqual(parts["/dev/sdd6"]["total"], 40 * gib - (17 * gib + 2 * mib))
+
+    def test_dm04_cancel_terminates_active_subprocess(self):
+        class _SubprocOp(BaseOperation):
+            def execute(self) -> OperationResult:
+                rc, _, err = self.run_cancellable_command(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    timeout=10,
+                )
+                return OperationResult(success=(rc == 0), message=err)
+
+        op = _SubprocOp()
+        timer = threading.Timer(0.15, op.cancel)
+        timer.start()
+        try:
+            res = op.execute()
+        finally:
+            timer.cancel()
+
+        self.assertFalse(res.success)
+        self.assertIsNone(op._active_process)
+        self.assertEqual(op.status.name, "CANCELLED")
+
+    def test_issue009_non_adjacent_resize_fails_mutation_cleanly(self):
+        disk = self.store.attach_virtual_disk("AdjDisk", size_gb=32.0, pt_table="GPT")
+        p1 = disk["partitions"][0]["device"]
+        # Shrink p1 cleanly to create space, then create p2 leaving trailing Unallocated after p2
+        self.assertTrue(
+            self.store.apply_operation_mutation("Resize / Move", disk["device"], p1, {"new_size": 8 * 1024**3}, {})
+        )
+        self.assertTrue(
+            self.store.apply_operation_mutation(
+                "Create Partition", disk["device"], "Unallocated",
+                {"size": 8 * 1024**3, "fs_type": "EXT4", "label": "Mid"},
+                {},
+            )
+        )
+        before_sizes = [int(p["total"]) for p in self.store.get_disk(disk["device"])["partitions"]]
+        # Extending p1 is blocked because p2 lies between p1 and trailing Unallocated
+        mutated = self.store.apply_operation_mutation(
+            "Resize / Move", disk["device"], p1, {"new_size": 12 * 1024**3}, {}
+        )
+        self.assertFalse(mutated)
+        after_sizes = [int(p["total"]) for p in self.store.get_disk(disk["device"])["partitions"]]
+        self.assertEqual(before_sizes, after_sizes)
+
+    def test_issue010_next_drive_letter_exhaustion_raises_value_error(self):
+        ws = self.store.attach_virtual_disk("LetterPool", size_gb=16.0, pt_table="GPT")
+        existing = self.store._state["managed_disks"]
+        ws["partitions"] = [
+            {"device": f"{chr(c)}:", "type": "Primary", "total": 512 * 1024**2, "used": 0, "free": 512 * 1024**2}
+            for c in range(ord("D"), ord("Z") + 1)
+        ] + [
+            {"device": "Unallocated", "type": "Unallocated", "total": 1024 * 1024**2, "used": 0, "free": 1024 * 1024**2}
+        ]
+        self.assertTrue(existing)
+        with patch.object(self.store, "_used_drive_letters", return_value={f"{chr(c)}:" for c in range(ord("C"), ord("Z") + 1)}):
+            with self.assertRaises(ValueError):
+                self.store._next_drive_letter()
+            ok = self.store.apply_operation_mutation(
+                "Create Partition", ws["device"], "Unallocated",
+                {"size": 256 * 1024**2, "fs_type": "EXT4"},
+                {},
+            )
+            self.assertFalse(ok)
 
 
 if __name__ == "__main__":

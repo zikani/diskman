@@ -33,7 +33,7 @@ class ChangeLabelOperation(BaseOperation):
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
             store = DiskStateStore.get_instance()
-            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            disk, _, part = store._find_disk_and_partition("", self.partition_id)
             img_path = disk.get("image_path") if disk else None
             is_win_phys = (
                 platform.system() == 'Windows'
@@ -43,6 +43,14 @@ class ChangeLabelOperation(BaseOperation):
             if not safe_mode and is_win_phys:
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real label change")
+                win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                    disk["device"] if disk else "",
+                    self.partition_id,
+                    disk_meta=disk,
+                    part_meta=part,
+                )
+                if win_prot:
+                    raise PermissionError(win_msg)
                 drive_root = self.partition_id if self.partition_id.endswith("\\") else f"{self.partition_id}\\"
                 if cancelled := self._run_step(0.55, f"Setting volume label on {drive_root} to '{self.new_label}'"):
                     return cancelled

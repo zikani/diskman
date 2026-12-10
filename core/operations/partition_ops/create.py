@@ -56,6 +56,11 @@ class CreatePartitionOperation(BaseOperation):
 
             if not safe_mode and is_win_phys:
                 from ...windows_disk_engine import WindowsDiskEngine
+                win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                    self.disk_id, "", disk_meta=disk
+                )
+                if win_prot:
+                    raise PermissionError(win_msg)
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition creation")
                 disk_num = WindowsDiskEngine.extract_disk_number(self.disk_id)

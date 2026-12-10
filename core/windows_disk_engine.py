@@ -937,6 +937,9 @@ class WindowsDiskEngine:
         """Resize a mounted Windows partition via Resize-Partition or DiskPart."""
         if platform.system() != "Windows":
             return False, "Windows volume resize requires Windows host."
+        is_prot, prot_msg = cls.is_protected_windows_target("", partition_id)
+        if is_prot:
+            return False, prot_msg
         if not cls.is_admin():
             return False, "Administrator privileges required for Windows partition resize."
 
@@ -1180,6 +1183,11 @@ class WindowsDiskEngine:
         staging_dir: str = "",
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Execute Windows OS + EFI/BCD migration manifest and bcdboot preparation."""
+        dst_prot, dst_msg = cls.is_protected_windows_target(
+            (dst_disk or {}).get("device", ""), "", disk_meta=dst_disk
+        )
+        if dst_prot:
+            return False, dst_msg, {}
         sys_drive = cls.get_system_drive_letter()
         src_parts = [p for p in (src_disk or {}).get("partitions", []) if p.get("type") != "Unallocated"]
         os_parts = [

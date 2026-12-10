@@ -59,6 +59,14 @@ class FormatPartitionOperation(BaseOperation):
 
             if not safe_mode and is_win_phys:
                 from ...windows_disk_engine import WindowsDiskEngine
+                win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                    disk["device"] if disk else "",
+                    self.partition_id,
+                    disk_meta=disk,
+                    part_meta=part,
+                )
+                if win_prot:
+                    raise PermissionError(win_msg)
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real format operation")
                 if cancelled := self._run_step(0.35, f"Formatting Windows volume {self.partition_id} as {self.fs_type.value.upper()}..."):

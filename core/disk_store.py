@@ -253,7 +253,7 @@ class DiskStateStore:
             res = subprocess.run(
                 [
                     "lsblk", "-J", "-b", "-o",
-                    "NAME,KNAME,START,SIZE,TYPE,FSTYPE,LABEL,MODEL,SERIAL,MOUNTPOINT,TRAN,ROTA,PTTYPE",
+                    "NAME,KNAME,START,SIZE,TYPE,FSTYPE,LABEL,MODEL,SERIAL,MOUNTPOINT,TRAN,ROTA,PTTYPE,PARTTYPE",
                 ],
                 capture_output=True,
                 text=True,
@@ -272,20 +272,32 @@ class DiskStateStore:
                     continue
                 dev_path = f"/dev/{dev.get('kname') or dev.get('name')}"
                 probe = LinuxDiskEngine.probe_smart_and_temp(dev_path, model=dev.get("model") or "")
+                pttype = str(dev.get("pttype") or "GPT").lower()
                 children = dev.get("children") or []
                 raw_parts = []
+                extended_spans: List[Tuple[int, int]] = []
                 for c in children:
                     c_sz = max(0, int(c.get("size") or 0))
                     raw_start = c.get("start")
                     start_byte: Optional[int] = None
                     if raw_start is not None and str(raw_start).strip() != "":
                         try:
-                            parsed_start = int(raw_start) * 512
+                            parsed_start = int(str(raw_start).strip()) * 512
                             if 0 <= parsed_start < size_b:
                                 start_byte = parsed_start
                         except (TypeError, ValueError):
                             start_byte = None
                     mp = c.get("mountpoint") or ""
+                    parttype = str(c.get("parttype") or "").strip().lower()
+                    is_ext_container = (
+                        parttype in {"0x5", "0xf", "0x85", "5", "f", "85"}
+                        or (pttype == "dos" and c_sz <= 2048 and not c.get("fstype") and not mp)
+                    )
+                    if is_ext_container:
+                        if start_byte is not None and c_sz > 2048:
+                            extended_spans.append((start_byte, min(size_b, start_byte + c_sz)))
+                        continue
+
                     c_used = 0
                     c_free = c_sz
                     c_pct = 0.0
@@ -295,20 +307,25 @@ class DiskStateStore:
                             c_used, c_free, c_pct = int(u.used), int(u.free), float(u.percent)
                         except OSError as exc:
                             logger.debug("disk_usage failed on %s: %s", mp, exc)
+                    clamped_sz = min(c_sz, size_b - start_byte) if start_byte is not None else min(c_sz, size_b)
+                    part_kind = "Primary"
+                    if start_byte is not None and any(es <= start_byte < ee for es, ee in extended_spans):
+                        part_kind = "Logical"
                     raw_parts.append({
                         "device": f"/dev/{c.get('kname') or c.get('name')}",
                         "mount_point": mp,
                         "file_system": (c.get("fstype") or "RAW").upper(),
-                        "total": min(c_sz, size_b - start_byte) if start_byte is not None else c_sz,
+                        "total": clamped_sz,
                         "used": c_used,
                         "free": c_free,
                         "percent": c_pct,
                         "label": c.get("label") or c.get("name") or "Partition",
-                        "type": "Primary",
+                        "type": part_kind,
                         "system": mp in ("/", "/boot", "/boot/efi"),
                         "cluster_size": 4096,
                         "start_byte": start_byte,
                         "geometry_verified": start_byte is not None,
+                        "geometry_overlap": False,
                         "description": f"Linux Partition ({c.get('name')})",
                     })
 
@@ -320,6 +337,8 @@ class DiskStateStore:
                 prev_end = DEFAULT_FIRST_OFFSET
                 for p in verified:
                     sb = int(p["start_byte"])
+                    if any(es <= sb < ee for es, ee in extended_spans):
+                        p["type"] = "Logical"
                     if sb - prev_end > MIB:
                         gap = sb - prev_end
                         plist.append({
@@ -336,6 +355,7 @@ class DiskStateStore:
                             "start_byte": prev_end,
                         })
                     elif sb < prev_end:
+                        p["geometry_overlap"] = True
                         logger.warning("Overlapping/unaligned Linux partition geometry on %s at %s", dev_path, p.get("device"))
                     plist.append(p)
                     prev_end = max(prev_end, sb + int(p["total"]))

@@ -194,7 +194,9 @@ class OperationService:
                     halted_on_error = True
                 continue
 
-            if queued.action in self.destructive_actions or queued.action in {"Change Drive Letter", "Hide Partition"}:
+            if queued.action in self.destructive_actions or queued.action in {
+                "Change Drive Letter", "Hide Partition", "Resize / Move", "Resize/Move"
+            }:
                 check_targets = (
                     self._collect_overwritten_targets(queued)
                     if queued.action in self.destructive_actions

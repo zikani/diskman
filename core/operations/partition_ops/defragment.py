@@ -31,6 +31,8 @@ class DefragmentOperation(BaseOperation):
             mp = part.get("mount_point") if part else None
             if mp and os.path.isdir(mp) and mp not in ("/", "C:\\", "C:/"):
                 for _, _, files in os.walk(mp):
+                    if cancelled := self._check_cancelled():
+                        return cancelled
                     file_count += len(files)
                     if file_count >= 5000:
                         break

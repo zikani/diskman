@@ -1,7 +1,8 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Callable
+from typing import Any, Dict, Optional, Callable, List, Tuple
 from dataclasses import dataclass
 from enum import Enum, auto
+import subprocess
 import time
 import logging
 
@@ -30,6 +31,7 @@ class BaseOperation(ABC):
         self.current_step = ""
         self.result = None
         self._is_cancelled = False
+        self._active_process: Optional[subprocess.Popen] = None
         self._callbacks = {
             'progress': [],
             'status_change': [],
@@ -41,10 +43,57 @@ class BaseOperation(ABC):
     def execute(self) -> OperationResult:
         """Execute the operation."""
         pass
+
+    def register_process(self, proc: Optional[subprocess.Popen]):
+        """Track an active subprocess so cancel() can terminate it promptly."""
+        self._active_process = proc
+
+    def clear_process(self, proc: Optional[subprocess.Popen] = None):
+        """Clear tracked subprocess once completed."""
+        if proc is None or self._active_process is proc:
+            self._active_process = None
+
+    def run_cancellable_command(self, cmd: List[str], timeout: int = 60) -> Tuple[int, str, str]:
+        """Run a subprocess with cancellation awareness and bounded wait."""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.register_process(proc)
+        try:
+            deadline = time.monotonic() + max(1, timeout)
+            while proc.poll() is None:
+                if self._is_cancelled:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    out, err = proc.communicate()
+                    return -1, out or "", err or "Operation cancelled"
+                if time.monotonic() >= deadline:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(0.05)
+            out, err = proc.communicate()
+            return proc.returncode, out or "", err or ""
+        finally:
+            self.clear_process(proc)
     
     def cancel(self):
-        """Request cancellation of the operation."""
+        """Request cancellation of the operation and terminate any active subprocess."""
         self._is_cancelled = True
+        proc = self._active_process
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except OSError:
+                pass
         self._update_status(OperationStatus.CANCELLED)
     
     def _update_progress(self, progress: float):

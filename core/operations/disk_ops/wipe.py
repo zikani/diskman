@@ -68,11 +68,12 @@ class WipeDiskOperation(BaseOperation):
                                 wf.write(buf)
                                 step_idx += 1
                                 pct = 0.20 + (0.68 * (step_idx / total_steps))
-                                self._run_step(
+                                if cancelled := self._run_step(
                                     pct,
                                     f"Wiping pass {pass_num + 1}/{self.passes} ({i + 1}/{chunk_count})...",
                                     0.04,
-                                )
+                                ):
+                                    return cancelled
                             wf.flush()
             else:
                 if self.method == WipeMethod.QUICK:
@@ -84,11 +85,12 @@ class WipeDiskOperation(BaseOperation):
                             if cancelled := self._check_cancelled():
                                 return cancelled
                             pct = 0.20 + (0.68 * ((pass_num * chunk_count) + i + 1) / (self.passes * chunk_count))
-                            self._run_step(
+                            if cancelled := self._run_step(
                                 pct,
                                 f"Pass {pass_num + 1}/{self.passes}: writing blocks ({i + 1}/{chunk_count})...",
                                 0.04,
-                            )
+                            ):
+                                return cancelled
 
             if self.verify:
                 if cancelled := self._run_step(0.95, "Verifying wiped sectors...", 0.06):
