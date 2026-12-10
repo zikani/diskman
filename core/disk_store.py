@@ -384,23 +384,10 @@ class DiskStateStore:
                         "system": False,
                         "start_byte": prev_end,
                     })
-                elif not verified:
-                    used_sum = sum(int(p.get("total", 0)) for p in raw_parts)
-                    if size_b - used_sum > MIB:
-                        rem = size_b - used_sum
-                        plist.append({
-                            "device": "Unallocated",
-                            "mount_point": "",
-                            "file_system": "N/A",
-                            "total": rem,
-                            "used": 0,
-                            "free": rem,
-                            "percent": 0.0,
-                            "label": "Unallocated",
-                            "type": "Unallocated",
-                            "system": False,
-                            "start_byte": None,
-                        })
+                # Without at least one authoritative START offset, partition
+                # sizes alone cannot establish free-space placement. Do not
+                # synthesize an Unallocated region from summed sizes.
+
 
                 is_ssd = str(dev.get("rota", "1")) == "0"
                 found.append({
