@@ -324,7 +324,12 @@ class DiskStateStore:
                         "system": mp in ("/", "/boot", "/boot/efi"),
                         "cluster_size": 4096,
                         "start_byte": start_byte,
-                        "geometry_verified": start_byte is not None,
+                        "geometry_verified": (
+                            start_byte is not None and c_sz <= size_b - start_byte
+                        ),
+                        "geometry_truncated": (
+                            start_byte is not None and c_sz > size_b - start_byte
+                        ),
                         "geometry_overlap": False,
                         "description": f"Linux Partition ({c.get('name')})",
                     })
@@ -334,12 +339,15 @@ class DiskStateStore:
                 unverified = [p for p in raw_parts if p.get("start_byte") is None]
                 verified.sort(key=lambda item: int(item["start_byte"]))
 
-                prev_end = DEFAULT_FIRST_OFFSET
+                # Start at the first verified partition to avoid treating the
+                # reserved partition-table/alignment area as free allocatable space.
+                # Thereafter preserve every positive inter-partition gap exactly.
+                prev_end = int(verified[0]["start_byte"]) if verified else DEFAULT_FIRST_OFFSET
                 for p in verified:
                     sb = int(p["start_byte"])
                     if any(es <= sb < ee for es, ee in extended_spans):
                         p["type"] = "Logical"
-                    if sb - prev_end > MIB:
+                    if sb > prev_end:
                         gap = sb - prev_end
                         plist.append({
                             "device": "Unallocated",
@@ -361,7 +369,7 @@ class DiskStateStore:
                     prev_end = max(prev_end, sb + int(p["total"]))
 
                 plist.extend(unverified)
-                if verified and size_b - prev_end > MIB:
+                if verified and size_b > prev_end:
                     rem = size_b - prev_end
                     plist.append({
                         "device": "Unallocated",
@@ -376,23 +384,10 @@ class DiskStateStore:
                         "system": False,
                         "start_byte": prev_end,
                     })
-                elif not verified:
-                    used_sum = sum(int(p.get("total", 0)) for p in raw_parts)
-                    if size_b - used_sum > MIB:
-                        rem = size_b - used_sum
-                        plist.append({
-                            "device": "Unallocated",
-                            "mount_point": "",
-                            "file_system": "N/A",
-                            "total": rem,
-                            "used": 0,
-                            "free": rem,
-                            "percent": 0.0,
-                            "label": "Unallocated",
-                            "type": "Unallocated",
-                            "system": False,
-                            "start_byte": None,
-                        })
+                # Without at least one authoritative START offset, partition
+                # sizes alone cannot establish free-space placement. Do not
+                # synthesize an Unallocated region from summed sizes.
+
 
                 is_ssd = str(dev.get("rota", "1")) == "0"
                 found.append({
@@ -841,8 +836,14 @@ class DiskStateStore:
                         return d, part_matches[0][0], part_matches[0][1], True
                     if len(part_matches) >= 1:
                         return d, part_matches[0][0], part_matches[0][1], False
+                    # A supplied disk identity is authoritative. Never fall back to
+                    # a same-named partition on another disk when this disk lacks it.
+                    return None, -1, None, False
 
-        # 2. Match partition_id across authoritative registry (detect duplicates across disks)
+        # 2. Match partition_id across authoritative registry only when disk_id
+        # was omitted; otherwise a global fallback could silently retarget.
+        if disk_id:
+            return None, -1, None, False
         if partition_id:
             cross_matches: List[Tuple[Dict, int, Dict]] = []
             for d in all_disks:

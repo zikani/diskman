@@ -656,5 +656,92 @@ class TestAuditFixes(unittest.TestCase):
             self.assertFalse(ok)
 
 
+    def test_resolve_target_never_falls_back_to_partition_on_other_disk(self):
+        disk_a = {
+            "device": "/dev/sda", "name": "A", "is_physical": True,
+            "partitions": [{"device": "/dev/sda1", "type": "Primary"}],
+        }
+        disk_b = {
+            "device": "/dev/sdb", "name": "B", "is_physical": True,
+            "partitions": [{"device": "/dev/sdb1", "type": "Primary"}],
+        }
+        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[disk_a, disk_b]):
+            disk, idx, part, ambiguous = self.store.resolve_target("/dev/sda", "/dev/sdb1")
+        self.assertIsNone(disk)
+        self.assertIsNone(part)
+        self.assertEqual(idx, -1)
+        self.assertFalse(ambiguous)
+
+    def test_destructive_partition_op_blocks_unverified_physical_geometry(self):
+        physical = {
+            "device": "/dev/sdz", "name": "Fixture disk", "is_physical": True,
+            "is_virtual": False, "is_host_protected": False,
+            "partitions": [{
+                "device": "/dev/sdz1", "type": "Primary", "system": False,
+                "mount_point": "/mnt/data", "geometry_verified": False,
+                "geometry_overlap": False, "geometry_truncated": False,
+            }],
+        }
+        svc = OperationService(safe_mode=False)
+        op = svc.create_queued_operation(
+            "Format Partition", "/dev/sdz", "/dev/sdz1", "Primary",
+            params={"fs_type": "EXT4", "confirm_physical": True},
+        )
+        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[physical]), \
+             patch.object(svc, "_build_operation") as mock_build:
+            result = svc.execute_queue([op])
+        self.assertFalse(result[0]["success"])
+        self.assertIn("invalid/unverified physical geometry", result[0]["message"])
+        mock_build.assert_not_called()
+
+    def test_lsblk_geometry_preserves_sub_mib_partition_gap(self):
+        mib = 1024 ** 2
+        gap = 512 * 1024
+        first_start = mib
+        first_size = 8 * mib
+        second_start = first_start + first_size + gap
+        fake_lsblk = {
+            "blockdevices": [{
+                "name": "sde", "kname": "sde", "size": 32 * mib,
+                "type": "disk", "pttype": "gpt",
+                "children": [
+                    {"name": "sde1", "kname": "sde1", "start": first_start // 512,
+                     "size": first_size, "type": "part", "fstype": "ext4"},
+                    {"name": "sde2", "kname": "sde2", "start": second_start // 512,
+                     "size": 8 * mib, "type": "part", "fstype": "ext4"},
+                ],
+            }]
+        }
+        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \
+             patch("core.disk_store.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(fake_lsblk))):
+            disks = self.store._discover_lsblk_disks()
+        unallocated = [p for p in disks[0]["partitions"] if p.get("type") == "Unallocated"]
+        self.assertTrue(any(int(p["total"]) == gap for p in unallocated))
+
+    def test_lsblk_missing_or_truncated_start_never_invents_free_space(self):
+        mib = 1024 ** 2
+        fake_lsblk = {
+            "blockdevices": [{
+                "name": "sdf", "kname": "sdf", "size": 32 * mib,
+                "type": "disk", "pttype": "gpt",
+                "children": [
+                    {"name": "sdf1", "kname": "sdf1", "start": None,
+                     "size": 8 * mib, "type": "part", "fstype": "ext4"},
+                    {"name": "sdf2", "kname": "sdf2", "start": (30 * mib) // 512,
+                     "size": 8 * mib, "type": "part", "fstype": "ext4"},
+                ],
+            }]
+        }
+        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \
+             patch("core.disk_store.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(fake_lsblk))):
+            disks = self.store._discover_lsblk_disks()
+        parts = disks[0]["partitions"]
+        sdf1 = next(p for p in parts if p["device"] == "/dev/sdf1")
+        sdf2 = next(p for p in parts if p["device"] == "/dev/sdf2")
+        self.assertFalse(sdf1["geometry_verified"])
+        self.assertFalse(sdf2["geometry_verified"])
+        self.assertTrue(sdf2["geometry_truncated"])
+        self.assertFalse(any(p.get("type") == "Unallocated" for p in parts))
+
 if __name__ == "__main__":
     unittest.main()

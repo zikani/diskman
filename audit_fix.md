@@ -154,25 +154,32 @@ The test is executed on Linux but supplies `Disk0` and `C:`. On Linux, `get_all_
 **Disposition:** DM-06 is confirmed as a test portability issue. DM-01 through DM-05 remain open. Do not use real disks for validation; use mocked APIs and sparse image fixtures. No local tests or destructive operations were run during this review.
 
 
-## Remediation verification — 10 Dec 2026 (auditfixes branch)
+## Corrective re-review of merged audit commit and follow-up fixes — 10 Dec 2026
 
-This reconciliation checks the current source and regression-test evidence against DM-01 through DM-06. It is a source/test review, **not a claim that CI was run locally or passed**.
+**Merged commit reviewed:** `343604d6f806452c7573ec44e0673ffcf8656eb7` (merge of PR #1 / `auditfixes`).
+**Disposition:** That merge only changed this Markdown report. Its remediation table overstated the evidence by treating the presence of regression tests and implementation paths as proof that each defect was fully closed. This section supersedes that table.
 
-| Finding | Current disposition | Evidence in current source/tests | Remaining caveat |
-|---|---|---|---|
-| DM-01 — physical target identity/confirmation | **Remediated in current implementation; regression coverage present** | `OperationService.execute_queue()` calls `DiskStateStore.resolve_target()`, rejects ambiguous/unresolved targets, and fails closed for physical devices not registered/confirmed. `tests/test_audit_fixes.py` includes `test_dm01_unregistered_physical_disks_blocked_across_all_destructive_actions` and stale/duplicate identity coverage. | Verify each native operation's last-mile identity check separately before certifying real-device safety. |
-| DM-02 — fabricated Linux offsets | **Remediated in current discovery projection; regression coverage present** | `test_dm02_lsblk_discovery_preserves_exact_start_gaps_and_trailing_space` asserts actual START-derived byte offsets, an inter-partition gap, and trailing free space. | This fixture is mocked; it does not validate every kernel/lsblk version or exotic partition-table layout. |
-| DM-03 — snapshot wording | **Remediated** | Snapshot payload is explicitly `operation_state_metadata` and states it does not capture raw sectors/filesystem contents; regression test checks payload and settings wording. | Metadata snapshot remains non-restorative; it is not a backup. |
-| DM-04 — stale active operation on exception | **Remediated** | `execute_queue()` catches execution exceptions, returns a failed result, and clears `_active_operation` in `finally`; regression test checks queue stop/continue behavior and cancellation state. | Native subprocess cancellation/termination still needs operation-by-operation validation. |
-| DM-05 — false success after mutation failure | **Remediated with explicit reconciliation-required status** | Mutation failure sets `reconciliation_required`, reloads and rescans state, and emits `completed_reconciliation_required`; regression test asserts the result and refresh calls. | Reconciliation status is not proof that the device's on-disk state is correct. |
-| DM-06 — platform-invalid host protection fixture | **Remediated in test** | The host-protection test discovers the host-protected inventory and includes a deterministic Linux-root fixture plus a non-system negative control. | Platform CI must still be observed for all matrix jobs. |
+### Re-review findings against current code
 
-Related backlog items ISSUE-008 (protected-target guards), ISSUE-009 (adjacent resize/offset handling), and ISSUE-010 (drive-letter exhaustion) also have corresponding current implementation/regression evidence. In particular, `_next_drive_letter()` raises a clear `ValueError` when D:–Z: are exhausted rather than silently reusing Z:.
+- **DM-01 — target identity:** `resolve_target()` now searches both managed and discovered devices and detects duplicate partition IDs. However, a mismatched explicit disk+partition pair could fall through to global partition lookup and return a partition belonging to another disk. Fixed in this follow-up: when disk_id resolves, partition lookup is confined to that disk; a miss fails closed.
+- **DM-02 — Linux geometry:** lsblk requests START and uses sector-derived byte offsets, but the projection previously suppressed gaps of 1 MiB or less and could mark a boundary-truncated partition as geometry verified. Fixed: every positive inter-partition and trailing gap is represented; first-partition reserved/alignment space is not misclassified as allocatable; out-of-bounds ranges are tagged unverified/truncated; missing START values no longer produce synthetic free-space totals from partition-size sums. Destructive partition-level actions now fail closed for physical partitions with explicitly unverified, overlapping, or truncated geometry.
+- **DM-03 — snapshots:** current implementation writes an `operation_state_metadata` JSON state snapshot and explicitly disclaims raw-sector/filesystem capture. It is metadata only, not a backup. This is a terminology/data-expectation mitigation, not recoverability.
+- **DM-04 — operation lifecycle:** current `execute_queue()` wraps `operation.execute()` in exception handling and `finally` clears `_active_operation`; queue policy produces failed/skipped outcomes as tested. This does not certify subprocess cancellation for every operation.
+- **DM-05 — state reconciliation:** successful native execution with failed model mutation yields `completed_reconciliation_required` and reload/scan. This accurately flags stale model risk, but cannot verify native disk state.
+- **DM-06 — host-protection test:** the fixture is now discovery-aware and adds a deterministic Linux root plus negative control. Still require the actual CI matrix result; source review cannot establish CI green.
 
-### Scope boundary — remote preview server
+### New follow-up regression coverage
 
-The remote preview/VNC server and its launcher (including `start_vnc.js`) are intentionally **out of scope for this development-only audit-fix reconciliation**. No preview-server deployment, remote service configuration, or production runtime behavior is changed by this commit. This exclusion is a development scope choice, not a recommendation to disable or ignore production security review of that service.
+Added tests for:
+1. Preventing explicit `/dev/sda` + `/dev/sdb1` from cross-disk fallback.
+2. Blocking destructive partition-level operations on physical partitions whose geometry is explicitly unverified (even with physical confirmation).
+3. Preserving sub-MiB partition gaps in lsblk-derived geometry.
+4. Refusing to synthesize free-space regions when START data is absent and flagging disk-boundary-truncated ranges.
 
-### Validation boundary
+### Scope — preview server
 
-The current regression tests were inspected as source, but they were not executed in this environment (the public repository could not be cloned because outbound DNS/network access was unavailable). Do not mark CI as passing based on this note. Run the repository's normal CI matrix before merging.
+Remote preview/VNC service and `start_vnc.js` remain deliberately excluded from this development-only follow-up. No preview-server runtime/deployment behavior is changed.
+
+### Validation
+
+Changes were applied through GitHub's repository API. I could not execute the test suite or platform CI in this environment; **tests are added, not claimed passing**. Review CI before merge, and do not test destructive paths against real disks.
