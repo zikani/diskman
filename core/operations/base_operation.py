@@ -1,12 +1,16 @@
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, Callable, List, Tuple
+import contextlib
 from dataclasses import dataclass
 from enum import Enum, auto
 import subprocess
+import threading
 import time
 import logging
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_OP_TLS = threading.local()
 
 class OperationStatus(Enum):
     PENDING = auto()
@@ -44,6 +48,28 @@ class BaseOperation(ABC):
         """Execute the operation."""
         pass
 
+    @classmethod
+    def current_operation(cls) -> Optional["BaseOperation"]:
+        """Return the active BaseOperation bound to the current thread, if any."""
+        stack = getattr(_ACTIVE_OP_TLS, "stack", None)
+        return stack[-1] if stack else None
+
+    @contextlib.contextmanager
+    def active_operation_context(self):
+        """Bind this operation to the current thread so nested engine subprocesses respect cancel()."""
+        stack = getattr(_ACTIVE_OP_TLS, "stack", None)
+        if stack is None:
+            stack = []
+            _ACTIVE_OP_TLS.stack = stack
+        stack.append(self)
+        try:
+            yield self
+        finally:
+            if stack and stack[-1] is self:
+                stack.pop()
+            elif self in stack:
+                stack.remove(self)
+
     def register_process(self, proc: Optional[subprocess.Popen]):
         """Track an active subprocess so cancel() can terminate it promptly."""
         self._active_process = proc
@@ -53,10 +79,30 @@ class BaseOperation(ABC):
         if proc is None or self._active_process is proc:
             self._active_process = None
 
-    def run_cancellable_command(self, cmd: List[str], timeout: int = 60) -> Tuple[int, str, str]:
+    def run_cancellable_command(
+        self,
+        cmd: List[str],
+        timeout: int = 60,
+        input_text: Optional[str] = None,
+    ) -> Tuple[int, str, str]:
         """Run a subprocess with cancellation awareness and bounded wait."""
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if self._is_cancelled:
+            self._update_status(OperationStatus.CANCELLED)
+            return -1, "", "Operation cancelled"
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         self.register_process(proc)
+        if input_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(input_text)
+                proc.stdin.close()
+            except OSError:
+                pass
         try:
             deadline = time.monotonic() + max(1, timeout)
             while proc.poll() is None:
@@ -67,6 +113,7 @@ class BaseOperation(ABC):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                     out, err = proc.communicate()
+                    self._update_status(OperationStatus.CANCELLED)
                     return -1, out or "", err or "Operation cancelled"
                 if time.monotonic() >= deadline:
                     proc.terminate()
@@ -84,6 +131,7 @@ class BaseOperation(ABC):
     def cancel(self):
         """Request cancellation of the operation and terminate any active subprocess."""
         self._is_cancelled = True
+        self._update_status(OperationStatus.CANCELLED)
         proc = self._active_process
         if proc is not None and proc.poll() is None:
             try:
@@ -94,7 +142,6 @@ class BaseOperation(ABC):
                     proc.kill()
             except OSError:
                 pass
-        self._update_status(OperationStatus.CANCELLED)
     
     def _update_progress(self, progress: float):
         """Update operation progress (0.0 to 1.0)."""

@@ -1,5 +1,6 @@
 import logging
 import os
+import platform
 import shutil
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
@@ -37,12 +38,22 @@ class ClonePartitionOperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
+            _, _, src_p = store._find_disk_and_partition("", self.source_partition_id)
+            dst_d, _, dst_p = store._find_disk_and_partition("", self.target_partition_id)
             if not safe_mode:
                 is_prot, prot_msg = store.is_protected_target("", self.target_partition_id)
                 if is_prot:
                     raise PermissionError(prot_msg)
-            _, _, src_p = store._find_disk_and_partition("", self.source_partition_id)
-            _, _, dst_p = store._find_disk_and_partition("", self.target_partition_id)
+                if platform.system() == "Windows":
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                        dst_d.get("device", "") if dst_d else "",
+                        self.target_partition_id,
+                        disk_meta=dst_d,
+                        part_meta=dst_p,
+                    )
+                    if win_prot:
+                        raise PermissionError(win_msg)
             if (not safe_mode) and src_p and dst_p:
                 mp_src = src_p.get("mount_point")
                 mp_dst = dst_p.get("mount_point")

@@ -17,9 +17,14 @@ from core.linux_disk_engine import LinuxDiskEngine
 from core.models import FileSystem
 from core.operation_service import OperationService
 from core.operations.base_operation import BaseOperation, OperationResult
+from core.operations.disk_ops.clone import CloneDiskOperation
 from core.operations.disk_ops.convert import ConvertDiskOperation, PartitionTableType
+from core.operations.disk_ops.migrate_os import MigrateOSOperation
+from core.operations.disk_ops.rebuild_mbr import RebuildMBROperation
+from core.operations.disk_ops.wipe import WipeDiskOperation, WipeMethod
 from core.operations.partition_ops.change_drive_letter import ChangeDriveLetterOperation
 from core.operations.partition_ops.change_label import ChangeLabelOperation
+from core.operations.partition_ops.clone_partition import ClonePartitionOperation
 from core.operations.partition_ops.create import CreatePartitionOperation
 from core.operations.partition_ops.delete import DeletePartitionOperation
 from core.operations.partition_ops.format import FormatPartitionOperation
@@ -654,6 +659,142 @@ class TestAuditFixes(unittest.TestCase):
                 {},
             )
             self.assertFalse(ok)
+
+    def test_dm01_remaining_ops_block_protected_targets_and_duplicate_names_fail_closed(self):
+        protected_host = {
+            "device": "\\\\.\\PHYSICALDRIVE0",
+            "name": "Shared NVMe Model",
+            "size_bytes": 256 * 1024**3,
+            "is_host_protected": True,
+            "is_physical": True,
+            "partitions": [
+                {"device": "C:", "system": True, "mount_point": "C:\\", "type": "Primary"},
+            ],
+        }
+        data_disk = {
+            "device": "\\\\.\\PHYSICALDRIVE2",
+            "name": "Shared NVMe Model",
+            "size_bytes": 256 * 1024**3,
+            "is_host_protected": False,
+            "is_physical": True,
+            "partitions": [
+                {"device": "K:", "system": False, "mount_point": "K:\\", "type": "Primary"},
+            ],
+        }
+        with patch.object(self.store, "get_all_non_wmi_disks", return_value=[protected_host, data_disk]):
+            # Exact device lookup succeeds uniquely; ambiguous display name fails closed
+            d_exact, _, _, amb_exact = self.store.resolve_target("\\\\.\\PHYSICALDRIVE2", "")
+            self.assertFalse(amb_exact)
+            self.assertEqual(d_exact["device"], "\\\\.\\PHYSICALDRIVE2")
+            _, _, _, amb_name = self.store.resolve_target("Shared NVMe Model", "")
+            self.assertTrue(amb_name)
+
+            with patch("core.operations.disk_ops.clone.platform.system", return_value="Windows"), \
+                 patch("core.operations.disk_ops.wipe.platform.system", return_value="Windows"), \
+                 patch("core.operations.disk_ops.rebuild_mbr.platform.system", return_value="Windows"), \
+                 patch("core.operations.disk_ops.migrate_os.platform.system", return_value="Windows"), \
+                 patch("core.operations.partition_ops.wipe_partition.platform.system", return_value="Windows"), \
+                 patch("core.operations.partition_ops.clone_partition.platform.system", return_value="Windows"), \
+                 patch("core.windows_disk_engine.platform.system", return_value="Windows"), \
+                 patch.object(WindowsDiskEngine, "is_admin", return_value=True), \
+                 patch.object(WindowsDiskEngine, "run_diskpart_script") as mock_dp:
+                r_cln = CloneDiskOperation("\\\\.\\PHYSICALDRIVE2", "\\\\.\\PHYSICALDRIVE0").execute()
+                r_wp = WipeDiskOperation("\\\\.\\PHYSICALDRIVE0", method=WipeMethod.QUICK).execute()
+                r_mbr = RebuildMBROperation("\\\\.\\PHYSICALDRIVE0").execute()
+                r_mig = MigrateOSOperation("\\\\.\\PHYSICALDRIVE2", "\\\\.\\PHYSICALDRIVE0").execute()
+                r_wpp = WipePartitionOperation("C:").execute()
+                r_clp = ClonePartitionOperation("K:", "C:").execute()
+                ok_usb, msg_usb, _ = WindowsDiskEngine.write_usb_media("\\\\.\\PHYSICALDRIVE0", "dummy.iso")
+
+        self.assertFalse(r_cln.success)
+        self.assertFalse(r_wp.success)
+        self.assertFalse(r_mbr.success)
+        self.assertFalse(r_mig.success)
+        self.assertFalse(r_wpp.success)
+        self.assertFalse(r_clp.success)
+        self.assertFalse(ok_usb)
+        self.assertIn("protected", msg_usb.lower())
+        mock_dp.assert_not_called()
+
+    def test_dm02_lsblk_non_1mib_early_start_and_unsorted_children(self):
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        fake_lsblk = {
+            "blockdevices": [
+                {
+                    "name": "sde",
+                    "kname": "sde",
+                    "start": None,
+                    "size": 20 * gib,
+                    "type": "disk",
+                    "pttype": "dos",
+                    # Unsorted: logical sde5 appears BEFORE extended container sde2, plus early sector 63 partition
+                    "children": [
+                        {
+                            "name": "sde5",
+                            "kname": "sde5",
+                            "start": str((5 * gib + 2 * mib) // 512) + "s",
+                            "size": 4 * gib,
+                            "type": "part",
+                            "fstype": "ext4",
+                            "parttype": "0x83",
+                        },
+                        {
+                            "name": "sde1",
+                            "kname": "sde1",
+                            "start": "63s",
+                            "size": 5 * gib - 63 * 512,
+                            "type": "part",
+                            "fstype": "vfat",
+                            "parttype": "0x0c",
+                        },
+                        {
+                            "name": "sde2",
+                            "kname": "sde2",
+                            "start": (5 * gib + mib) // 512,
+                            "size": 10 * gib,
+                            "type": "part",
+                            "fstype": None,
+                            "parttype": "0x5",
+                        },
+                    ],
+                }
+            ]
+        }
+        fake_proc = MagicMock(returncode=0, stdout=json.dumps(fake_lsblk))
+        with patch("core.disk_store.shutil.which", return_value="/usr/bin/lsblk"), \
+             patch("core.disk_store.subprocess.run", return_value=fake_proc):
+            discovered = self.store._discover_lsblk_disks()
+
+        self.assertEqual(len(discovered), 1)
+        parts = [p for p in discovered[0]["partitions"] if p["type"] != "Unallocated"]
+        by_dev = {p["device"]: p for p in parts}
+        self.assertEqual(by_dev["/dev/sde1"]["start_byte"], 63 * 512)
+        self.assertFalse(by_dev["/dev/sde1"]["geometry_overlap"])
+        self.assertEqual(by_dev["/dev/sde5"]["type"], "Logical")
+        self.assertFalse(by_dev["/dev/sde5"]["geometry_overlap"])
+
+    def test_dm04_engine_subprocess_cancelled_via_active_operation_context(self):
+        class _EngineOp(BaseOperation):
+            def execute(self) -> OperationResult:
+                with self.active_operation_context():
+                    rc, _, err = WindowsDiskEngine._run_subprocess(
+                        [sys.executable, "-c", "import time; time.sleep(10)"],
+                        timeout=10,
+                    )
+                    return OperationResult(success=(rc == 0), message=err)
+
+        op = _EngineOp()
+        timer = threading.Timer(0.15, op.cancel)
+        timer.start()
+        try:
+            res = op.execute()
+        finally:
+            timer.cancel()
+
+        self.assertFalse(res.success)
+        self.assertIsNone(op._active_process)
+        self.assertEqual(op.status.name, "CANCELLED")
 
 
     def test_resolve_target_never_falls_back_to_partition_on_other_disk(self):

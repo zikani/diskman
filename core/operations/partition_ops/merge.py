@@ -67,12 +67,13 @@ class MergePartitionsOperation(BaseOperation):
                 partner = self.target_partition_id.replace(":", "").replace("\\", "").strip().upper()
                 if cancelled := self._run_step(0.35, f"Deleting secondary volume {partner} and extending {surviving}..."):
                     return cancelled
-                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
-                    f"select volume {partner}",
-                    "delete volume override",
-                    f"select volume {surviving}",
-                    "extend",
-                ])
+                with self.active_operation_context():
+                    dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
+                        f"select volume {partner}",
+                        "delete volume override",
+                        f"select volume {surviving}",
+                        "extend",
+                    ])
                 if not dp_ok:
                     raise RuntimeError(f"Diskpart merge failed: {dp_out}")
             else:

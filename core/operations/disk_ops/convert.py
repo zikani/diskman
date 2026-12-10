@@ -81,13 +81,14 @@ class ConvertDiskOperation(BaseOperation):
                     )
                     if win_prot:
                         raise PermissionError(win_msg)
-                    ok, conv_msg = WindowsDiskEngine.convert_disk_partition_table(
-                        self.disk_id,
-                        self.target_type.value.upper(),
-                        img_path=img_path or "",
-                        pt_specs=pt_specs,
-                        total_bytes=int(disk.get("size_bytes", 0)) if disk else 0,
-                    )
+                    with self.active_operation_context():
+                        ok, conv_msg = WindowsDiskEngine.convert_disk_partition_table(
+                            self.disk_id,
+                            self.target_type.value.upper(),
+                            img_path=img_path or "",
+                            pt_specs=pt_specs,
+                            total_bytes=int(disk.get("size_bytes", 0)) if disk else 0,
+                        )
                     if not ok:
                         raise RuntimeError(conv_msg)
 

@@ -147,7 +147,28 @@ class WindowsDiskEngine:
     # Command & Script Builders (Cleanly Separated & Unit Testable)
     # ------------------------------------------------------------------
     @staticmethod
-    def run_powershell_json(ps_script: str, timeout: int = 12) -> Tuple[bool, Any, str]:
+    def _run_subprocess(
+        cmd: List[str],
+        timeout: int = 60,
+        input_text: Optional[str] = None,
+    ) -> Tuple[int, str, str]:
+        """Run a Windows subprocess via active BaseOperation cancellable runner when available."""
+        from .operations.base_operation import BaseOperation
+        active_op = BaseOperation.current_operation()
+        if active_op is not None:
+            return active_op.run_cancellable_command(cmd, timeout=timeout, input_text=input_text)
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    @classmethod
+    def run_powershell_json(cls, ps_script: str, timeout: int = 12) -> Tuple[bool, Any, str]:
         """Execute a PowerShell command returning JSON payload."""
         ps_bin = shutil.which("powershell") or shutil.which("pwsh")
         if not ps_bin:
@@ -158,17 +179,14 @@ class WindowsDiskEngine:
             "if ($res.Count -eq 0) { '[]' } else { $res | ConvertTo-Json -Depth 5 -Compress }"
         )
         try:
-            proc = subprocess.run(
+            rc, stdout, stderr = cls._run_subprocess(
                 [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped],
-                capture_output=True,
-                text=True,
                 timeout=timeout,
-                check=False,
             )
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or "").strip()
-                return False, None, err or f"PowerShell exited with code {proc.returncode}"
-            raw = (proc.stdout or "").strip()
+            if rc != 0:
+                err = (stderr or stdout or "").strip()
+                return False, None, err or f"PowerShell exited with code {rc}"
+            raw = (stdout or "").strip()
             if not raw:
                 return True, [], ""
             parsed = json.loads(raw)
@@ -178,8 +196,8 @@ class WindowsDiskEngine:
         except Exception as exc:
             return False, None, str(exc)
 
-    @staticmethod
-    def run_diskpart_script(lines: List[str], timeout: int = 60) -> Tuple[bool, str]:
+    @classmethod
+    def run_diskpart_script(cls, lines: List[str], timeout: int = 60) -> Tuple[bool, str]:
         """Execute a temporary DiskPart script cleanly and remove the script file."""
         dp_bin = shutil.which("diskpart") or "diskpart"
         script_text = "\n".join(line.strip() for line in lines if line is not None) + "\nexit\n"
@@ -187,17 +205,11 @@ class WindowsDiskEngine:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(script_text)
-            proc = subprocess.run(
-                [dp_bin, "/s", script_path],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            rc, stdout, stderr = cls._run_subprocess([dp_bin, "/s", script_path], timeout=timeout)
+            out = ((stdout or "") + "\n" + (stderr or "")).strip()
             low_out = out.lower()
-            if proc.returncode != 0 or "diskpart has encountered an error" in low_out or "virtual disk service error" in low_out:
-                return False, out or f"diskpart failed with exit code {proc.returncode}"
+            if rc != 0 or "diskpart has encountered an error" in low_out or "virtual disk service error" in low_out:
+                return False, out or f"diskpart failed with exit code {rc}"
             return True, out
         except FileNotFoundError:
             return False, "diskpart.exe is unavailable on this host."
@@ -886,6 +898,10 @@ class WindowsDiskEngine:
         is_prot, prot_msg = cls.is_protected_windows_target("", target)
         if is_prot:
             return False, prot_msg
+        from .disk_store import DiskStateStore
+        st_prot, st_msg = DiskStateStore.get_instance().is_protected_target("", target)
+        if st_prot:
+            return False, st_msg
         if not cls.is_admin():
             return False, "Administrator privileges required to format physical Windows volumes."
 
@@ -923,9 +939,8 @@ class WindowsDiskEngine:
                 cmd.append(f"/A:{int(cluster_size)}")
             if compression and fs_clean == "NTFS":
                 cmd.append("/C")
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            stdout, stderr = proc.communicate(input="\nY\n", timeout=120)
-            if proc.returncode != 0:
+            rc, stdout, stderr = cls._run_subprocess(cmd, timeout=120, input_text="\nY\n")
+            if rc != 0:
                 return False, f"Windows format failed: {stderr or stdout or err}"
             return True, f"Formatted {dl} as {fs_clean} via format.com."
         finally:
@@ -940,6 +955,10 @@ class WindowsDiskEngine:
         is_prot, prot_msg = cls.is_protected_windows_target("", partition_id)
         if is_prot:
             return False, prot_msg
+        from .disk_store import DiskStateStore
+        st_prot, st_msg = DiskStateStore.get_instance().is_protected_target("", partition_id)
+        if st_prot:
+            return False, st_msg
         if not cls.is_admin():
             return False, "Administrator privileges required for Windows partition resize."
 
@@ -974,14 +993,18 @@ class WindowsDiskEngine:
         if not dl.endswith(":"):
             dl += ":"
         cmd = ["chkdsk", dl]
-        if fix_errors and cls.is_admin():
+        is_prot, _ = cls.is_protected_windows_target("", dl)
+        if not is_prot:
+            from .disk_store import DiskStateStore
+            is_prot, _ = DiskStateStore.get_instance().is_protected_target("", dl)
+        if fix_errors and cls.is_admin() and not is_prot:
             cmd.append("/F")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-            out = (proc.stdout or proc.stderr or "").strip()
-            if proc.returncode in (0, 1):
+            rc, stdout, stderr = cls._run_subprocess(cmd, timeout=120)
+            out = (stdout or stderr or "").strip()
+            if rc in (0, 1):
                 return True, out or f"chkdsk completed on {dl}."
-            return False, out or f"chkdsk exited with code {proc.returncode}"
+            return False, out or f"chkdsk exited with code {rc}"
         except Exception as exc:
             return False, str(exc)
 
@@ -1001,8 +1024,8 @@ class WindowsDiskEngine:
                 return True, f"Optimized volume {letter}: via Optimize-Volume."
         try:
             args = ["defrag", f"{letter}:", "/O" if optimize else "/D"]
-            proc = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
-            return proc.returncode == 0, (proc.stdout or proc.stderr or f"defrag finished ({proc.returncode})").strip()
+            rc, stdout, stderr = cls._run_subprocess(args, timeout=120)
+            return rc == 0, (stdout or stderr or f"defrag finished ({rc})").strip()
         except Exception as exc:
             return False, str(exc)
 
@@ -1018,6 +1041,10 @@ class WindowsDiskEngine:
         is_prot, prot_msg = cls.is_protected_windows_target(disk_id, "")
         if is_prot:
             return False, prot_msg
+        from .disk_store import DiskStateStore
+        st_prot, st_msg = DiskStateStore.get_instance().is_protected_target(disk_id, "")
+        if st_prot:
+            return False, st_msg
         if not cls.is_admin():
             return False, "Administrator privileges required for Windows disk conversion."
 
@@ -1026,14 +1053,11 @@ class WindowsDiskEngine:
             return False, f"Cannot determine Windows disk number for {disk_id}."
 
         if style == "GPT" and shutil.which("mbr2gpt"):
-            proc = subprocess.run(
+            rc, _, _ = cls._run_subprocess(
                 ["mbr2gpt", "/convert", f"/disk:{disk_num}", "/allowFullOS"],
-                capture_output=True,
-                text=True,
                 timeout=120,
-                check=False,
             )
-            if proc.returncode == 0:
+            if rc == 0:
                 return True, f"Converted Disk {disk_num} to GPT losslessly via mbr2gpt."
 
         dp_ok, dp_out = cls.run_diskpart_script([
@@ -1107,14 +1131,11 @@ class WindowsDiskEngine:
                     rf.write(f"DiskMan Windows Bootable Media\r\nProfile: {os_type}\r\n")
                 if progress_cb:
                     progress_cb(50, "Running Windows ADK oscdimg.exe...")
-                proc = subprocess.run(
+                rc, _, _ = cls._run_subprocess(
                     [oscdimg, "-m", "-o", f"-l{label[:16]}", f"-b{os.path.join(boot_dir, 'etfsboot.com')}", staging, output_path],
-                    capture_output=True,
-                    text=True,
                     timeout=60,
-                    check=False,
                 )
-                if proc.returncode == 0 and os.path.isfile(output_path):
+                if rc == 0 and os.path.isfile(output_path):
                     if progress_cb:
                         progress_cb(100, "ISO9660 created via oscdimg.exe.")
                     return True, f"Built ISO9660 image via oscdimg.exe ({os.path.getsize(output_path):,} bytes)."
@@ -1145,6 +1166,13 @@ class WindowsDiskEngine:
         """
         if platform.system() != "Windows":
             return False, "Windows USB flashing requires Windows host.", False
+        is_prot, prot_msg = cls.is_protected_windows_target(raw_target, "")
+        if is_prot:
+            return False, prot_msg, False
+        from .disk_store import DiskStateStore
+        st_prot, st_msg = DiskStateStore.get_instance().is_protected_target(raw_target, "")
+        if st_prot:
+            return False, st_msg, False
         if not cls.is_admin():
             return False, f"Administrator privileges required to format and flash {raw_target}.", True
 
@@ -1213,8 +1241,8 @@ class WindowsDiskEngine:
         if platform.system() == "Windows" and cls.is_admin() and dst_disk and dst_disk.get("is_physical") and shutil.which("bcdboot"):
             # Only apply bcdboot if destination Windows tree already exists or after copy
             if os.path.isdir(f"{target_letter}\\Windows"):
-                proc = subprocess.run(bcd_cmd, capture_output=True, text=True, timeout=60, check=False)
-                executed_bcd = proc.returncode == 0
+                rc, _, _ = cls._run_subprocess(bcd_cmd, timeout=60)
+                executed_bcd = rc == 0
 
         if staging_dir:
             os.makedirs(staging_dir, exist_ok=True)

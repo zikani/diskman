@@ -1,5 +1,6 @@
 from enum import Enum
 import os
+import platform
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
 
@@ -33,6 +34,14 @@ class WipeDiskOperation(BaseOperation):
                 is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
                 if is_prot:
                     raise PermissionError(prot_msg)
+                if platform.system() == "Windows":
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    disk_meta = store.get_disk(self.disk_id)
+                    win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                        self.disk_id, "", disk_meta=disk_meta
+                    )
+                    if win_prot:
+                        raise PermissionError(win_msg)
             img_path = store.get_image_path_for_disk(self.disk_id)
 
             if cancelled := self._run_step(0.15, f"Preparing {self.method.value} wipe on {self.disk_id}...", 0.06):

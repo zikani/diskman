@@ -79,7 +79,8 @@ class CreatePartitionOperation(BaseOperation):
                     quick=self.quick_format,
                     primary=self.primary,
                 )
-                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script(script_lines, timeout=90)
+                with self.active_operation_context():
+                    dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script(script_lines, timeout=90)
                 if not dp_ok:
                     raise RuntimeError(f"Diskpart failed: {dp_out}")
             else:

@@ -61,10 +61,11 @@ class ChangeDriveLetterOperation(BaseOperation):
                 old_letter = self.partition_id.replace(":", "").replace("\\", "").strip()
                 if cancelled := self._run_step(0.45, f"Assigning {new_letter}: to volume {old_letter}..."):
                     return cancelled
-                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
-                    f"select volume {old_letter}",
-                    f"assign letter={new_letter}",
-                ])
+                with self.active_operation_context():
+                    dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
+                        f"select volume {old_letter}",
+                        f"assign letter={new_letter}",
+                    ])
                 if not dp_ok:
                     raise RuntimeError(f"Diskpart failed: {dp_out}")
             else:

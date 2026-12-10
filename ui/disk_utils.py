@@ -437,7 +437,9 @@ class DiskManager:
 
         if self.wmi is None:
             all_disks = store.get_all_non_wmi_disks()
-            d_match = next((d for d in all_disks if d.get("device") == device_id or d.get("name") == device_id), None)
+            d_match = next((d for d in all_disks if d.get("device") == device_id), None)
+            if d_match is None:
+                d_match = next((d for d in all_disks if d.get("name") == device_id), None)
             dev_node = device_id if (str(device_id).startswith("/dev/") or WindowsDiskEngine.is_physical_drive_path(device_id)) else (d_match.get("image_path", "") if d_match else "")
             img_path = d_match.get("image_path", "") if d_match else ""
             model = d_match.get("model", "") if d_match else ""

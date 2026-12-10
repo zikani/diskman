@@ -1,5 +1,6 @@
 import logging
 import os
+import platform
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_store import DiskStateStore
 
@@ -26,11 +27,18 @@ class RebuildMBROperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
+            disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
             if not safe_mode:
                 is_prot, prot_msg = store.is_protected_target(self.disk_id, "")
                 if is_prot:
                     raise PermissionError(prot_msg)
-            disk, _, _ = store._find_disk_and_partition(self.disk_id, "")
+                if platform.system() == "Windows":
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                        self.disk_id, "", disk_meta=disk
+                    )
+                    if win_prot:
+                        raise PermissionError(win_msg)
             from ...disk_engine import DiskEngine
             if (not safe_mode) and img_path and os.path.isfile(img_path) and not DiskEngine.is_physical_device(img_path):
                 pt_specs = []

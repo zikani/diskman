@@ -71,14 +71,15 @@ class FormatPartitionOperation(BaseOperation):
                     raise PermissionError("Administrator privileges required for real format operation")
                 if cancelled := self._run_step(0.35, f"Formatting Windows volume {self.partition_id} as {self.fs_type.value.upper()}..."):
                     return cancelled
-                ok, fmt_msg = WindowsDiskEngine.format_volume(
-                    target=self.partition_id,
-                    fs_type=self.fs_type.value,
-                    label=self.label,
-                    quick=self.quick_format,
-                    cluster_size=self.cluster_size,
-                    compression=self.compression,
-                )
+                with self.active_operation_context():
+                    ok, fmt_msg = WindowsDiskEngine.format_volume(
+                        target=self.partition_id,
+                        fs_type=self.fs_type.value,
+                        label=self.label,
+                        quick=self.quick_format,
+                        cluster_size=self.cluster_size,
+                        compression=self.compression,
+                    )
                 if not ok:
                     raise RuntimeError(fmt_msg)
             else:

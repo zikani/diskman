@@ -329,7 +329,8 @@ class OperationService:
             operation.on_progress(_on_prog)
             self._active_operation = operation
             try:
-                operation_result = operation.execute()
+                with operation.active_operation_context():
+                    operation_result = operation.execute()
                 if operation_result is None:
                     operation_result = OperationResult(
                         success=False,

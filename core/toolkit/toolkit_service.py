@@ -390,9 +390,19 @@ class ToolkitService:
             dd_bin = shutil.which("dd")
             if dd_bin:
                 _emit_progress(progress_callback, 0.90, f"Writing ISO9660 image to {raw_target} via dd...")
-                proc = subprocess.run([dd_bin, f"if={out_path}", f"of={raw_target}", "bs=4M", "conv=fsync"], capture_output=True, text=True, timeout=120)
-                if proc.returncode != 0:
-                    return {"success": False, "message": f"USB write failed: {proc.stderr}", "data": {"output_path": out_path}}
+                from ..operations.base_operation import BaseOperation
+                active_op = BaseOperation.current_operation()
+                if active_op is not None:
+                    rc, _, err = active_op.run_cancellable_command(
+                        [dd_bin, f"if={out_path}", f"of={raw_target}", "bs=4M", "conv=fsync"],
+                        timeout=120,
+                    )
+                    if rc != 0:
+                        return {"success": False, "message": f"USB write failed: {err}", "data": {"output_path": out_path}}
+                else:
+                    proc = subprocess.run([dd_bin, f"if={out_path}", f"of={raw_target}", "bs=4M", "conv=fsync"], capture_output=True, text=True, timeout=120)
+                    if proc.returncode != 0:
+                        return {"success": False, "message": f"USB write failed: {proc.stderr}", "data": {"output_path": out_path}}
 
         _emit_progress(progress_callback, 0.92, "Verifying ISO9660 image SHA-256 checksum...")
         h = hashlib.sha256()

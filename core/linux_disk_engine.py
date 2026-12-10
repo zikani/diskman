@@ -98,6 +98,16 @@ class LinuxDiskEngine:
     """Real Linux block, filesystem, telemetry, benchmark, and ISO9660 engine."""
 
     @staticmethod
+    def _run_subprocess(cmd: List[str], timeout: int = 30) -> Tuple[int, str, str]:
+        """Run a Linux subprocess via active BaseOperation cancellable runner when available."""
+        from .operations.base_operation import BaseOperation
+        active_op = BaseOperation.current_operation()
+        if active_op is not None:
+            return active_op.run_cancellable_command(cmd, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    @staticmethod
     def is_admin() -> bool:
         """Return True if running with root/administrator privileges."""
         if os.name == "nt":
@@ -957,8 +967,8 @@ class LinuxDiskEngine:
                     cmd.extend(["-L", label[:16]])
                 cmd.extend([img_path, str(blocks)])
                 try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                    if proc.returncode == 0:
+                    rc, _, _ = cls._run_subprocess(cmd, timeout=30)
+                    if rc == 0:
                         return True, f"Formatted {fs_upper} slice via {os.path.basename(mkfs_bin)} ({blk_sz}B blocks)."
                 except (OSError, subprocess.SubprocessError) as exc:
                     logger.debug("mkfs fallback triggered: %s", exc)
@@ -1104,9 +1114,9 @@ class LinuxDiskEngine:
             if e2fsck:
                 flag = "-p" if fix_errors else "-n"
                 try:
-                    proc = subprocess.run([e2fsck, flag, img_path], capture_output=True, text=True, timeout=20)
-                    if proc.returncode in (0, 1):
-                        return True, f"e2fsck ({flag}) completed cleanly (exit {proc.returncode})."
+                    rc, _, _ = cls._run_subprocess([e2fsck, flag, img_path], timeout=20)
+                    if rc in (0, 1):
+                        return True, f"e2fsck ({flag}) completed cleanly (exit {rc})."
                 except (OSError, subprocess.SubprocessError) as exc:
                     logger.debug("e2fsck failed, falling back to superblock verify: %s", exc)
 
@@ -1168,8 +1178,8 @@ class LinuxDiskEngine:
             if r2fs:
                 target_kb = max(256, min(new_size // 1024, 256 * 1024))
                 try:
-                    proc = subprocess.run([r2fs, "-f", img_path, f"{target_kb}K"], capture_output=True, text=True, timeout=20)
-                    if proc.returncode == 0:
+                    rc, _, _ = cls._run_subprocess([r2fs, "-f", img_path, f"{target_kb}K"], timeout=20)
+                    if rc == 0:
                         return True, f"Resized {fs_upper} filesystem to {target_kb} KiB via resize2fs."
                 except (OSError, subprocess.SubprocessError) as exc:
                     logger.debug("resize2fs fallback: %s", exc)
@@ -1542,8 +1552,8 @@ class LinuxDiskEngine:
                         "-b", "boot/diskman_eltorito.img", "-no-emul-boot",
                         "-boot-load-size", "4", "-boot-info-table", staging,
                     ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                if proc.returncode == 0 and os.path.isfile(output_path):
+                rc, _, _ = cls._run_subprocess(cmd, timeout=30)
+                if rc == 0 and os.path.isfile(output_path):
                     if progress_cb:
                         progress_cb(100, "ISO9660 image created via system toolchain.")
                     return True, f"Built ISO9660 image via {os.path.basename(iso_tool)} ({os.path.getsize(output_path):,} bytes)."

@@ -1,5 +1,6 @@
 import logging
 import os
+import platform
 import shutil
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...disk_engine import DiskEngine
@@ -31,10 +32,21 @@ class WipePartitionOperation(BaseOperation):
                 return cancelled
 
             store = DiskStateStore.get_instance()
-            is_prot, prot_msg = store.is_protected_target("", self.partition_id)
-            if not safe_mode and is_prot:
-                raise PermissionError(prot_msg)
             disk, _, part = store._find_disk_and_partition("", self.partition_id)
+            if not safe_mode:
+                is_prot, prot_msg = store.is_protected_target("", self.partition_id)
+                if is_prot:
+                    raise PermissionError(prot_msg)
+                if platform.system() == "Windows":
+                    from ...windows_disk_engine import WindowsDiskEngine
+                    win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(
+                        disk.get("device", "") if disk else "",
+                        self.partition_id,
+                        disk_meta=disk,
+                        part_meta=part,
+                    )
+                    if win_prot:
+                        raise PermissionError(win_msg)
             img_path = disk.get("image_path") if disk else None
 
             if (not safe_mode) and part and part.get("mount_point") and os.path.isdir(part["mount_point"]):

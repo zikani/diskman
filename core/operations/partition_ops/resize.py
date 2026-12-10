@@ -70,7 +70,8 @@ class ResizePartitionOperation(BaseOperation):
                 if self.new_size is not None:
                     if cancelled := self._run_step(0.45, f"Resizing Windows volume {self.partition_id}..."):
                         return cancelled
-                    ok, r_msg = WindowsDiskEngine.resize_volume(self.partition_id, self.new_size)
+                    with self.active_operation_context():
+                        ok, r_msg = WindowsDiskEngine.resize_volume(self.partition_id, self.new_size)
                     if not ok:
                         raise RuntimeError(r_msg)
                     if cancelled := self._run_step(0.75, "Completed Windows partition resize..."):

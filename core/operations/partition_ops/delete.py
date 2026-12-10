@@ -57,10 +57,11 @@ class DeletePartitionOperation(BaseOperation):
                 target = self.partition_id.replace(":", "").replace("\\", "").strip().upper()
                 if cancelled := self._run_step(0.35, f"Deleting volume {target}..."):
                     return cancelled
-                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
-                    f"select volume {target}",
-                    "delete partition override",
-                ], timeout=60)
+                with self.active_operation_context():
+                    dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
+                        f"select volume {target}",
+                        "delete partition override",
+                    ], timeout=60)
                 if not dp_ok:
                     raise RuntimeError(f"Diskpart failed: {dp_out}")
             else:
