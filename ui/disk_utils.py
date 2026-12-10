@@ -384,7 +384,8 @@ class DiskManager:
             return self._measure_real_io_baseline(device_id)
 
         try:
-            drive_num = device_id.split('PHYSICALDRIVE')[-1]
+            extracted_num = WindowsDiskEngine.extract_disk_number(device_id)
+            drive_num = str(extracted_num) if extracted_num is not None else device_id.split('PHYSICALDRIVE')[-1]
             perf_data = self.wmi.Win32_PerfFormattedData_PerfDisk_PhysicalDisk(Name=f"{drive_num}")
             if not perf_data:
                 perf_data = self.wmi.Win32_PerfFormattedData_PerfDisk_PhysicalDisk()
@@ -471,7 +472,8 @@ class DiskManager:
 
     def _get_wmi_smart_attributes(self, device_id: str) -> List[dict]:
         smart_attributes = []
-        drive_num = device_id.split('PHYSICALDRIVE')[-1]
+        extracted_num = WindowsDiskEngine.extract_disk_number(device_id)
+        drive_num = str(extracted_num) if extracted_num is not None else device_id.split('PHYSICALDRIVE')[-1]
         
         try:
             # WMI MSStorageDriver_ATAPISmartData is in root\wmi namespace
@@ -487,9 +489,7 @@ class DiskManager:
             
             if drive_smart:
                 vendor_data = drive_smart.VendorSpecific
-                # S.M.A.R.T. data is complex to parse manually from raw bytes,
-                # here we provide a simplified version of common attributes.
-                # Attributes start at offset 2, each attribute is 12 bytes.
+                # S.M.A.R.T. attributes start at offset 2, each attribute is 12 bytes.
                 common_attrs = {
                     1: "Raw Read Error Rate",
                     5: "Reallocated Sectors Count",
@@ -501,22 +501,32 @@ class DiskManager:
                     199: "UDMA CRC Error Count"
                 }
                 
-                for i in range(2, 362, 12):
+                limit = min(362, len(vendor_data) - 10)
+                for i in range(2, limit, 12):
                     attr_id = vendor_data[i]
-                    if attr_id == 0: continue
+                    if attr_id == 0:
+                        continue
                     
-                    status_flag = vendor_data[i+1] # simplified
-                    value = vendor_data[i+3]
-                    worst = vendor_data[i+4]
-                    raw_value = int.from_bytes(vendor_data[i+5:i+11], byteorder='little')
+                    value = vendor_data[i + 3]
+                    if attr_id == 194:
+                        raw_temp = int(vendor_data[i + 5])
+                        if 0 <= raw_temp <= 120:
+                            raw_display = f"{raw_temp} C"
+                            attr_status = "OK" if raw_temp < 65 else "Caution"
+                        else:
+                            continue
+                    else:
+                        raw_value = int.from_bytes(vendor_data[i + 5:i + 11], byteorder='little')
+                        raw_display = str(raw_value)
+                        attr_status = "OK" if value > 10 else "Warning"
                     
                     if attr_id in common_attrs:
                         smart_attributes.append({
                             'id': attr_id,
                             'name': common_attrs[attr_id],
                             'value': str(value),
-                            'raw': str(raw_value),
-                            'status': "OK" if value > 10 else "Warning" # Very simplified threshold
+                            'raw': raw_display,
+                            'status': attr_status,
                         })
         except Exception as e:
             # Check for specific WMI COM errors (0x80041003 = WBEM_E_ACCESS_DENIED)

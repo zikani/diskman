@@ -205,16 +205,20 @@ class DiskStateStore:
             })
 
         if not parts:
-            usage = psutil.disk_usage("/")
+            is_win = platform.system() == "Windows"
+            fallback_dev = WindowsDiskEngine.get_system_drive_letter() if is_win else "C:"
+            fallback_mp = f"{fallback_dev}\\" if is_win else "/"
+            fallback_fs = "NTFS" if is_win else "EXT4"
+            usage = psutil.disk_usage(fallback_mp)
             parts.append({
-                "device": "C:",
-                "mount_point": "/",
-                "file_system": "EXT4",
+                "device": fallback_dev,
+                "mount_point": fallback_mp,
+                "file_system": fallback_fs,
                 "total": int(usage.total),
                 "used": int(usage.used),
                 "free": int(usage.free),
                 "percent": round(float(usage.percent), 2),
-                "label": "System Root (/)",
+                "label": f"System Root ({fallback_mp})",
                 "type": "Primary",
                 "system": True,
                 "active": True,
@@ -785,12 +789,36 @@ class DiskStateStore:
             "Format",
             "Wipe Partition",
             "Wipe Disk",
+            "Clone Disk",
+            "Clone/Migrate",
+            "Clone/Migrate OS",
+            "Clone Partition",
+            "Merge",
+            "Merge Partitions",
+            "Initialize Disk",
+            "Convert Disk",
+            "Rebuild MBR",
         }
-        if action in destructive_actions:
-            is_prot, _ = self.is_protected_target(disk_id, partition_id)
-            if is_prot:
-                logger.warning("Blocked destructive action '%s' on protected target %s / %s", action, disk_id, partition_id)
-                return False
+        if action in destructive_actions or action in {"Change Drive Letter", "Hide Partition"}:
+            if action in {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS"}:
+                check_pairs = [(str(params.get("target_disk_id") or ""), "")]
+            elif action == "Clone Partition":
+                check_pairs = [(str(params.get("target_disk_id") or ""), str(params.get("target_partition_id") or ""))]
+            elif action in {"Merge", "Merge Partitions"}:
+                check_pairs = [
+                    (disk_id, partition_id),
+                    (disk_id, str(params.get("target_partition_id") or "")),
+                ]
+            else:
+                check_pairs = [(disk_id, partition_id)]
+
+            for t_disk, t_part in check_pairs:
+                if not t_disk and not t_part:
+                    continue
+                is_prot, _ = self.is_protected_target(t_disk, t_part)
+                if is_prot:
+                    logger.warning("Blocked action '%s' on protected target %s / %s", action, t_disk, t_part)
+                    return False
 
         disk, p_idx, part = self._find_disk_and_partition(disk_id, partition_id)
         if disk is None and action not in {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS"}:
@@ -956,6 +984,8 @@ class DiskStateStore:
             return True
 
         if action == "Change Drive Letter" and part is not None:
+            if part.get("system"):
+                return False
             nl = str(params.get("drive_letter") or result_data.get("new_letter") or "").strip().upper()
             if nl:
                 cand = f"{nl[0]}:"
@@ -969,6 +999,8 @@ class DiskStateStore:
             return False
 
         if action == "Hide Partition" and part is not None:
+            if part.get("system"):
+                return False
             currently_hidden = bool(part.get("hidden", False))
             if currently_hidden:
                 part["hidden"] = False
@@ -1066,9 +1098,13 @@ class DiskStateStore:
             return True
 
         if action in {"Merge", "Merge Partitions"} and disk is not None and part is not None:
+            if part.get("system"):
+                return False
             partner_id = str(params.get("target_partition_id") or "")
             p2_idx = next((i for i, p in enumerate(disk["partitions"]) if p.get("device") == partner_id and i != p_idx), -1)
             if p2_idx >= 0 and abs(p2_idx - p_idx) == 1:
+                if disk["partitions"][p2_idx].get("system"):
+                    return False
                 p2 = disk["partitions"].pop(p2_idx)
                 part["total"] = int(part["total"]) + int(p2["total"])
                 part["used"] = int(part.get("used", 0)) + int(p2.get("used", 0))
@@ -1194,6 +1230,10 @@ class DiskStateStore:
             dst_id = str(params.get("target_disk_id") or "")
             src_d, _, _ = self._find_disk_and_partition(src_id, src_id)
             dst_d, _, _ = self._find_disk_and_partition(dst_id, dst_id)
+            if dst_d and dst_d.get("is_physical") and not params.get("confirm_physical"):
+                return False
+            if dst_d and (dst_d.get("is_host_protected") or any(p.get("system") for p in dst_d.get("partitions", []))):
+                return False
             if src_d and dst_d and src_d["device"] != dst_d["device"]:
                 dst_d["partition_table"] = src_d["partition_table"]
                 cloned_parts = []

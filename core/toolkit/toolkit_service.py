@@ -243,9 +243,12 @@ class ToolkitService:
         store = DiskStateStore.get_instance()
         _, _, part = store._find_disk_and_partition("", partition_id)
 
+        temp_root = os.path.normcase(os.path.normpath(tempfile.gettempdir()))
         targets = [os.path.join(_data_dir(), "tmp")]
         if part and part.get("mount_point") and os.path.isdir(part["mount_point"]):
-            targets.append(part["mount_point"])
+            mp_norm = os.path.normpath(part["mount_point"])
+            if mp_norm not in ("/", "C:\\", "C:", "C:/"):
+                targets.append(mp_norm)
         else:
             targets.append(tempfile.gettempdir())
 
@@ -259,7 +262,8 @@ class ToolkitService:
                 continue
             for pat in ("*.tmp", "*.bak", "diskman_cleanup_*.junk"):
                 for fp in glob.glob(os.path.join(folder, pat)):
-                    if fp.startswith(tempfile.gettempdir()) and "diskman" not in os.path.basename(fp).lower():
+                    fp_norm = os.path.normcase(os.path.normpath(fp))
+                    if (fp_norm == temp_root or fp_norm.startswith(temp_root + os.sep)) and "diskman" not in os.path.basename(fp).lower():
                         continue
                     try:
                         sz = os.path.getsize(fp)

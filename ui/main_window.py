@@ -4,6 +4,7 @@ import os
 import json
 import logging
 import platform
+import tempfile
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,7 @@ from PyQt5.QtCore import Qt, QSize, QRect, QTimer, QThread, pyqtSignal, QCoreApp
 from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QFont, QFontMetrics, QIcon, QPixmap
 
 from core.toolkit import ToolkitService
+from core.disk_engine import DiskEngine
 from core.operation_service import OperationService
 from core.partition_manager_service import PartitionManagerService
 from core.performance_service import PerformanceService
@@ -940,12 +942,13 @@ class PartitionManagerPage(QWidget):
         )
         if confirm.exec_() != QDialog.Accepted:
             return
-        if self.disk_manager.detach_virtual_disk(disk_device, delete_file=True):
+        ok, msg = self.disk_manager.detach_virtual_disk(disk_device, delete_image=True)
+        if ok:
             self.load_disks()
             self.operationsCompleted.emit()
-            self.update_status(f"Detached virtual disk {disk_device}.")
+            self.update_status(msg or f"Detached virtual disk {disk_device}.")
         else:
-            self.update_status(f"Failed to detach {disk_device}.", error=True)
+            self.update_status(msg or f"Failed to detach {disk_device}.", error=True)
 
     def _explore_selected_partition(self):
         if self.selected_partition_dict:
@@ -1139,11 +1142,14 @@ class PartitionManagerPage(QWidget):
             if params is None:
                 self.update_status(f"Operation '{operation_name}' cancelled by user.")
                 return
+            target_disk = str(params.get("source_disk_id") or self.selected_disk_device)
+            target_part = target_disk if operation_name in {"Clone Disk", "Clone/Migrate OS"} else self.selected_partition_label
+            target_type = "Disk" if operation_name in {"Clone Disk", "Clone/Migrate OS"} else (self.selected_partition_type or "Unknown")
             self.partition_service.add_pending_operation(
                 operation_name,
-                self.selected_disk_device,
-                self.selected_partition_label,
-                self.selected_partition_type or "Unknown",
+                target_disk,
+                target_part,
+                target_type,
                 params
             )
             self.redo_operations.clear()
@@ -1195,10 +1201,7 @@ class PartitionManagerPage(QWidget):
                 return None
             return CloneDialog(targets, self, source_disk_info=disk).get_values()
         if operation_name == "Change Label":
-            values = LabelDialog(self).get_values()
-            if values is None:
-                CustomMessageBox("Invalid Label", "Label cannot be empty.", self).exec_()
-            return values
+            return LabelDialog(self).get_values()
         if operation_name == "Check File System":
             return CheckFileSystemDialog(self).get_values()
         if operation_name == "Defragment":
@@ -1311,11 +1314,27 @@ class PartitionManagerPage(QWidget):
             CustomMessageBox("No Operations", "There are no pending operations to apply.", self).exec_()
             return
         store = DiskStateStore.get_instance()
-        has_protected_or_physical = any(
-            store.is_protected_target(op.disk_id, op.partition_id)
-            or (getattr(store.get_disk(op.disk_id), "is_physical", False) if store.get_disk(op.disk_id) else False)
-            for op in queued
-        )
+        def _op_touches_protected_or_physical(op) -> bool:
+            p = op.params or {}
+            clone_actions = {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS", "Clone Partition"}
+            checks = []
+            if op.action not in clone_actions:
+                checks.append((op.disk_id, op.partition_id))
+            dst_disk = str(p.get("target_disk_id") or "")
+            dst_part = str(p.get("target_partition_id") or "")
+            if dst_disk or dst_part:
+                checks.append((dst_disk, dst_part))
+            for d_id, p_id in checks:
+                if not d_id and not p_id:
+                    continue
+                if store.is_protected_target(d_id, p_id)[0]:
+                    return True
+                d_meta = store.get_disk(d_id)
+                if d_meta and d_meta.get("is_physical"):
+                    return True
+            return False
+
+        has_protected_or_physical = any(_op_touches_protected_or_physical(op) for op in queued)
         require_confirm = bool(self.settings_service.get("require_destructive_confirmation", True))
         if not require_confirm and not has_protected_or_physical:
             self.apply_operations()
@@ -1453,6 +1472,13 @@ class PartitionManagerPage(QWidget):
         if self._tasks_listener:
             self._tasks_listener.set_pending_operations(self.partition_service.get_pending_operations())
 
+    def cleanup(self):
+        if self._auto_refresh_timer.isActive():
+            self._auto_refresh_timer.stop()
+        if self._op_worker is not None and self._op_worker.isRunning():
+            self.operation_service.cancel_active_operation()
+            self._op_worker.wait(800)
+
     def update_status(self, message: str, error: bool = False):
         t = get_theme_tokens(self.settings_service.get("theme", "Light (Default)"))
         if error:
@@ -1570,7 +1596,7 @@ class PerformancePage(QWidget):
             self.health_bar.setValue(0)
             self.health_pct.setText("Unavailable")
             self.health_pct.setStyleSheet("color: #64748b; font-weight: bold; font-size: 12px; border: none;")
-            self.retry_elev_btn.setVisible(True)
+            self.retry_elev_btn.setVisible(not DiskEngine.is_admin() and bool(report.get("elevation_required") or not smart_attrs))
         else:
             self.smart_table.setRowCount(len(smart_attrs))
             warnings = 0
@@ -1593,6 +1619,10 @@ class PerformancePage(QWidget):
             self.retry_elev_btn.setVisible(bool(report.get("elevation_required")))
 
         self._refresh_ui_elements(perf)
+
+    def cleanup(self):
+        if self._timer.isActive():
+            self._timer.stop()
 
     def _refresh_ui_elements(self, perf):
         self._stat_labels["Seq Read"].setText(f"{self._perf_data['read']:.1f} MB/s")
@@ -2042,7 +2072,7 @@ class TasksPage(QWidget):
         self.refresh_view()
 
     def _export_log(self):
-        out_path = os.path.join("/tmp", f"diskman-operations-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+        out_path = os.path.join(tempfile.gettempdir(), f"diskman-operations-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
         payload = [
             {"date_time": r[0], "operation": r[1], "target": r[2], "duration": r[3], "result": r[4], "message": r[5]}
             for r in self._history_rows
@@ -2702,7 +2732,14 @@ class DiskConverterPage(QWidget):
             self.disk_combo.addItem("No disks detected", "")
         self.disk_combo.blockSignals(False)
         self._refresh_target_preview()
-        self._converter_stats["pending"].setText("0 Queued")
+
+    def set_pending_count(self, count: int):
+        if "pending" in self._converter_stats:
+            self._converter_stats["pending"].setText(f"{max(0, int(count))} Queued")
+
+    def cleanup(self):
+        if self._conv_worker is not None and self._conv_worker.isRunning():
+            self._conv_worker.wait(800)
 
     def set_callbacks(self, queue_callback, preview_callback):
         self._queue_conversion_callback = queue_callback
@@ -2999,6 +3036,16 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if getattr(self, "_settings_cb", None):
             SettingsService.unsubscribe(self._settings_cb)
+        for page in (
+            getattr(self, "partition_page", None),
+            getattr(self, "performance_page", None),
+            getattr(self, "disk_clone_page", None),
+            getattr(self, "disk_converter_page", None),
+            getattr(self, "recovery_page", None),
+            getattr(self, "bootable_page", None),
+        ):
+            if page is not None and hasattr(page, "cleanup"):
+                page.cleanup()
         super().closeEvent(event)
 
     def _create_title_bar(self):
@@ -3179,6 +3226,8 @@ class MainWindow(QMainWindow):
 
     def _on_queue_count_changed(self, count: int):
         self.tasks_btn.set_badge_count(count)
+        if hasattr(self, "disk_converter_page"):
+            self.disk_converter_page.set_pending_count(count)
         if count > 0:
             self.header_pill_btn.setText(f"Execute {count} Task(s)")
             self.header_pill_btn.setStyleSheet("""

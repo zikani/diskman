@@ -197,6 +197,7 @@ class SectorGridWidget(QWidget):
         step_x = (self.width() - 4) / max(1, self.cols)
         step_y = (self.height() - 4) / max(1, self.rows)
 
+        t = _dialog_tokens()
         idx = 0
         for r in range(self.rows):
             y = int(2 + r * step_y)
@@ -205,9 +206,9 @@ class SectorGridWidget(QWidget):
                 if idx in self.bad_indices:
                     color = QColor("#ef4444")
                 elif idx < self.scanned_blocks:
-                    color = QColor("#1d74f5")
+                    color = QColor(t["accent"])
                 else:
-                    color = QColor("#d9dde3")
+                    color = QColor(t["progress_track"])
                 painter.fillRect(x, y, box, box, color)
                 idx += 1
 
@@ -251,17 +252,18 @@ class InteractivePartitionHandleBar(QWidget):
         return QRectF(14, 14, max(40, self.width() - 28), 30)
 
     def paintEvent(self, event):
+        t = _dialog_tokens()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         outer = QRectF(1, 2, self.width() - 2, self.height() - 4)
-        painter.setPen(QPen(QColor("#cbd5e1"), 1))
-        painter.setBrush(QBrush(QColor("#ffffff")))
+        painter.setPen(QPen(QColor(t["border"]), 1))
+        painter.setBrush(QBrush(QColor(t["card_bg"])))
         painter.drawRoundedRect(outer, 5, 5)
 
         tr = self._track_rect()
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#eef2f6")))
+        painter.setBrush(QBrush(QColor(t["progress_track"])))
         painter.drawRoundedRect(tr, 4, 4)
 
         x1 = tr.left() + self.start_ratio * tr.width()
@@ -272,16 +274,16 @@ class InteractivePartitionHandleBar(QWidget):
 
         fill = QColor("#f47a7a") if self.is_low_space else QColor("#679ef6")
         painter.setBrush(QBrush(fill))
-        painter.setPen(QPen(QColor("#1d74f5"), 1.6))
+        painter.setPen(QPen(QColor(t["accent"]), 1.6))
         painter.drawRoundedRect(bar, 4, 4)
 
         # Left & Right circular drag dot handles
         for hx in (bar.left(), bar.right()):
             cy = bar.center().y()
-            painter.setPen(QPen(QColor("#1e293b"), 1.5))
-            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.setPen(QPen(QColor(t["text_primary"]), 1.5))
+            painter.setBrush(QBrush(QColor(t["card_bg"])))
             painter.drawEllipse(QPointF(hx, cy), 5.5, 5.5)
-            painter.setPen(QPen(QColor("#1e293b"), 1.3))
+            painter.setPen(QPen(QColor(t["text_primary"]), 1.3))
             painter.drawLine(QPointF(hx - 1.5, cy - 2.5), QPointF(hx - 1.5, cy + 2.5))
             painter.drawLine(QPointF(hx + 1.5, cy - 2.5), QPointF(hx + 1.5, cy + 2.5))
 
@@ -875,7 +877,7 @@ class DeletePartitionDialog(DiskManStyledDialog):
             warning=True,
         )
         self.wipe = QCheckBox("Wipe partition data permanently (secure erase)")
-        self.wipe.setStyleSheet("margin-left: 60px; color: #475569; font-size: 12px;")
+        self.wipe.setStyleSheet(f"margin-left: 60px; color: {self._tokens['text_secondary']}; font-size: 12px;")
         self.body.addWidget(self.wipe)
         self.set_button_labels("Yes", "No")
 
@@ -1492,10 +1494,11 @@ class ResizeDialog(DiskManStyledDialog):
         self.body.addWidget(self.handle_bar)
 
         # Partition size spinbox
+        t = self._tokens
         sz_row = QHBoxLayout()
         sz_row.setSpacing(14)
         sz_lbl = QLabel("Partition size:")
-        sz_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        sz_lbl.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; border: none;")
         sz_row.addWidget(sz_lbl)
 
         self.size_input = QDoubleSpinBox()
@@ -1516,7 +1519,7 @@ class ResizeDialog(DiskManStyledDialog):
         self._adv_btn = QPushButton("Advanced Settings  ▾")
         self._adv_btn.setCursor(Qt.PointingHandCursor)
         self._adv_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #1d74f5; "
+            f"QPushButton {{ background: transparent; border: none; color: {t['accent']}; "
             "font-size: 12px; font-weight: 500; text-align: left; padding: 2px 0; }"
         )
         self._adv_btn.clicked.connect(self._toggle_advanced)
@@ -1524,28 +1527,29 @@ class ResizeDialog(DiskManStyledDialog):
 
         self._adv_box = QFrame()
         self._adv_box.setVisible(False)
-        self._adv_box.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; }")
+        self._adv_box.setStyleSheet(f"QFrame {{ background: {t['surface_bg']}; border: 1px solid {t['border']}; border-radius: 5px; }}")
         al = QHBoxLayout(self._adv_box)
         al.setContentsMargins(12, 8, 12, 8)
         al.setSpacing(16)
         self._before_lbl = QLabel("Unallocated space before: 0.00 GB")
-        self._before_lbl.setStyleSheet("font-size: 11px; color: #475569; border: none;")
+        self._before_lbl.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none;")
         self._after_lbl = QLabel(f"Unallocated space after: {self.handle_bar.unallocated_after_gb():.2f} GB")
-        self._after_lbl.setStyleSheet("font-size: 11px; color: #475569; border: none;")
+        self._after_lbl.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']}; border: none;")
         al.addWidget(self._before_lbl)
         al.addWidget(self._after_lbl)
         al.addStretch()
         self.body.addWidget(self._adv_box)
 
     def _step_header(self, num: int, text: str) -> QHBoxLayout:
+        t = self._tokens
         hl = QHBoxLayout()
         hl.setSpacing(8)
         badge = QLabel(str(num))
         badge.setFixedSize(18, 18)
         badge.setAlignment(Qt.AlignCenter)
-        badge.setStyleSheet("background: #1d74f5; color: #ffffff; border-radius: 9px; font-size: 11px; font-weight: bold; border: none;")
+        badge.setStyleSheet(f"background: {t['accent']}; color: #ffffff; border-radius: 9px; font-size: 11px; font-weight: bold; border: none;")
         lbl = QLabel(text)
-        lbl.setStyleSheet("font-size: 13px; font-weight: 500; color: #0f172a; border: none;")
+        lbl.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {t['text_primary']}; border: none;")
         hl.addWidget(badge)
         hl.addWidget(lbl)
         hl.addStretch()
@@ -1607,19 +1611,20 @@ class AdjustLayoutDialog(DiskManStyledDialog):
 
         txt = QVBoxLayout()
         txt.setSpacing(2)
+        tk = self._tokens
         cap_str = f"{disk_info.size_gb:.2f} GB" if disk_info else "500.00 GB"
         model_str = (disk_info.model or disk_info.name) if disk_info else "Storage Drive"
         t = QLabel(f"Disk {disk_index} ({cap_str})")
-        t.setStyleSheet("font-size: 14px; font-weight: 700; color: #0f172a; border: none;")
+        t.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {tk['text_primary']}; border: none;")
         m = QLabel(model_str)
-        m.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        m.setStyleSheet(f"font-size: 12px; color: {tk['text_secondary']}; border: none;")
         txt.addWidget(t)
         txt.addWidget(m)
         top.addLayout(txt, 1)
         self.body.addLayout(top)
 
         hint = QLabel("You can choose a partition and drag dots from the head or tail to change the whole disk layout.")
-        hint.setStyleSheet("font-size: 12px; color: #1d74f5; border: none;")
+        hint.setStyleSheet(f"font-size: 12px; color: {tk['accent']}; border: none;")
         self.body.addWidget(hint)
 
         self.disk_strip = DialogDiskStrip(
@@ -1634,7 +1639,7 @@ class AdjustLayoutDialog(DiskManStyledDialog):
         sz_row = QHBoxLayout()
         sz_row.setSpacing(14)
         sz_lbl = QLabel("Partition size:")
-        sz_lbl.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        sz_lbl.setStyleSheet(f"font-size: 12px; color: {tk['text_secondary']}; border: none;")
         sz_row.addWidget(sz_lbl)
 
         self.size_input = QDoubleSpinBox()
@@ -1686,23 +1691,24 @@ class MergeDialog(DiskManStyledDialog):
         self.body.addWidget(self.source_strip)
 
         # Fallback quick target selector when running without DiskInfo or unallocated
+        t = self._tokens
         self.info_banner = QFrame()
-        self.info_banner.setStyleSheet("QFrame { background: #e8f0fe; border-radius: 4px; border: none; }")
+        self.info_banner.setStyleSheet(f"QFrame {{ background: {t['accent_soft']}; border-radius: 4px; border: 1px solid {t['accent_border']}; }}")
         ibl = QHBoxLayout(self.info_banner)
         ibl.setContentsMargins(10, 6, 10, 6)
         ibl.setSpacing(8)
         ibadge = QLabel("i")
         ibadge.setFixedSize(16, 16)
         ibadge.setAlignment(Qt.AlignCenter)
-        ibadge.setStyleSheet("background: #1d74f5; color: white; border-radius: 8px; font-size: 10px; font-weight: bold; border: none;")
+        ibadge.setStyleSheet(f"background: {t['accent']}; color: white; border-radius: 8px; font-size: 10px; font-weight: bold; border: none;")
         self.banner_lbl = QLabel("Please select a partition to merge")
-        self.banner_lbl.setStyleSheet("font-size: 12px; color: #1d74f5; border: none;")
+        self.banner_lbl.setStyleSheet(f"font-size: 12px; color: {t['accent']}; border: none;")
         ibl.addWidget(ibadge)
         ibl.addWidget(self.banner_lbl, 1)
         self.body.addWidget(self.info_banner)
 
         prev_hdr = QLabel("Disk layout after merge")
-        prev_hdr.setStyleSheet("font-size: 12px; color: #64748b; border: none;")
+        prev_hdr.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; border: none;")
         self.body.addWidget(prev_hdr)
 
         self.preview_container = QVBoxLayout()
@@ -1908,6 +1914,13 @@ class SurfaceTestDialog(DiskManStyledDialog):
 
     def _on_scan_finished(self, result):
         data = (result.data or {}) if result else {}
+        if result and not result.success:
+            err_msg = result.message or "Surface scan failed."
+            self.step_lbl.setStyleSheet("font-size: 11px; color: #dc2626; font-weight: 600; border: none;")
+            self.step_lbl.setText(err_msg[:72])
+            self._stat_vals["Remaining time:"].setText("Stopped")
+            self._stat_vals["Speed:"].setText("Unavailable")
+            return
         bad = int(data.get("bad_sectors", 0))
         verified_b = int(data.get("bytes_verified", 0))
         elapsed = max(0.05, float(data.get("elapsed_sec", time.perf_counter() - self._start_ts)))
@@ -2008,7 +2021,12 @@ class LabelDialog(DiskManStyledDialog):
         self._add_label("New volume label")
         self.label_input = QLineEdit()
         self.label_input.setPlaceholderText("Enter partition label")
+        self.label_input.textChanged.connect(self._validate_label)
         self.body.addWidget(self.label_input)
+        self.primary_btn.setEnabled(False)
+
+    def _validate_label(self, text: str):
+        self.primary_btn.setEnabled(bool(text.strip()))
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:
@@ -2166,6 +2184,19 @@ class CloneDiskDialog(DiskManStyledDialog):
         self.verify = QCheckBox("Optimize target layout for SSD 4K alignment")
         self.verify.setChecked(True)
         self.body.addWidget(self.verify)
+        self._same_hint = QLabel("Source and target disks must be different.")
+        self._same_hint.setStyleSheet("color: #dc2626; font-size: 11px; border: none;")
+        self.body.addWidget(self._same_hint)
+        self.source_combo.currentIndexChanged.connect(self._validate_pair)
+        self.target_combo.currentIndexChanged.connect(self._validate_pair)
+        self._validate_pair()
+
+    def _validate_pair(self):
+        s = self.source_combo.currentText()
+        t = self.target_combo.currentText()
+        valid = bool(s and t and s != t)
+        self._same_hint.setVisible(not valid)
+        self.primary_btn.setEnabled(valid)
 
     def get_values(self):
         if self.exec_() == QDialog.Accepted:

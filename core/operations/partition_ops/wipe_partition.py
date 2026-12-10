@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
+from ...disk_engine import DiskEngine
 from ...disk_store import DiskStateStore
 
 logger = logging.getLogger(__name__)
@@ -48,13 +49,25 @@ class WipePartitionOperation(BaseOperation):
                 for s in range(substeps):
                     if cancelled := self._check_cancelled():
                         return cancelled
-                    if (not safe_mode) and img_path and os.path.isfile(img_path) and s == 0:
-                        with open(img_path, "r+b") as wf:
-                            sz = min(512 * 1024, os.path.getsize(img_path))
-                            wf.seek(min(4096, sz))
-                            pattern = os.urandom(min(262144, sz)) if self.method == "random" else (b"\x00" * min(262144, sz))
-                            wf.write(pattern)
-                            wf.flush()
+                    if (
+                        (not safe_mode)
+                        and img_path
+                        and os.path.isfile(img_path)
+                        and not DiskEngine.is_physical_device(img_path)
+                        and part is not None
+                        and s == 0
+                    ):
+                        img_sz = os.path.getsize(img_path)
+                        offset_b = store.get_partition_offset_bytes(disk, self.partition_id)
+                        part_sz = int(part.get("total", 0) or 0)
+                        if 0 < offset_b < img_sz and part_sz > 0:
+                            wipe_len = min(262144, part_sz, img_sz - offset_b)
+                            if wipe_len > 0:
+                                with open(img_path, "r+b") as wf:
+                                    wf.seek(offset_b)
+                                    pattern = os.urandom(wipe_len) if self.method == "random" else (b"\x00" * wipe_len)
+                                    wf.write(pattern)
+                                    wf.flush()
                     idx += 1
                     pct = 0.18 + 0.72 * (idx / total)
                     if cancelled := self._run_step(

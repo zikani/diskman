@@ -199,6 +199,15 @@ async function startDesktopStack() {
   }, 600);
 }
 
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderBootPage() {
   return `<!doctype html>
 <html>
@@ -216,7 +225,7 @@ function renderBootPage() {
 <body>
   <div class="card">
     <h1>Starting DiskMan Desktop</h1>
-    <p>${installStatus}</p>
+    <p>${escapeHtml(installStatus)}</p>
   </div>
 </body>
 </html>`;
@@ -252,10 +261,20 @@ function startHttpProxyServer() {
       return;
     }
 
-    const safePath = path.normalize(reqUrl).replace(/^(\.\.[/\\])+/, '');
-    const filePath = path.join(NOVNC_DIR, safePath);
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(reqUrl);
+    } catch (_) {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
 
-    if (!filePath.startsWith(NOVNC_DIR)) {
+    const novncRoot = path.resolve(NOVNC_DIR);
+    const relativeReq = decodedPath.replace(/^[/\\]+/, '');
+    const filePath = path.resolve(novncRoot, relativeReq);
+
+    if (filePath !== novncRoot && !filePath.startsWith(novncRoot + path.sep)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;

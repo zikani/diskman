@@ -77,7 +77,40 @@ class OperationService:
         "Format",
         "Wipe Partition",
         "Wipe Disk",
+        "Clone Disk",
+        "Clone/Migrate",
+        "Clone/Migrate OS",
+        "Clone Partition",
+        "Merge",
+        "Merge Partitions",
+        "Initialize Disk",
+        "Convert Disk",
+        "Rebuild MBR",
     }
+
+    _destination_only_actions = {
+        "Clone Disk",
+        "Clone/Migrate",
+        "Clone/Migrate OS",
+        "Clone Partition",
+    }
+
+    def _collect_overwritten_targets(self, queued: QueuedOperation) -> List[Tuple[str, str]]:
+        params = self._normalize_params(queued.action, queued.params or {})
+        if queued.action in {"Clone Disk", "Clone/Migrate", "Clone/Migrate OS"}:
+            dst_disk = str(params.get("target_disk_id") or "")
+            return [(dst_disk, "")] if dst_disk else []
+        if queued.action == "Clone Partition":
+            dst_part = str(params.get("target_partition_id") or "")
+            dst_disk = str(params.get("target_disk_id") or "")
+            return [(dst_disk, dst_part)] if (dst_disk or dst_part) else []
+        if queued.action in {"Merge", "Merge Partitions"}:
+            targets = [(queued.disk_id, str(params.get("source_partition_id") or queued.partition_id))]
+            partner = str(params.get("target_partition_id") or "")
+            if partner:
+                targets.append((queued.disk_id, partner))
+            return targets
+        return [(queued.disk_id, queued.partition_id)]
 
     def __init__(self, safe_mode: bool = False):
         self.safe_mode = safe_mode
@@ -135,30 +168,32 @@ class OperationService:
                     status_callback(result["message"], True)
                 continue
 
-            if queued.action in self.destructive_actions:
-                is_prot, prot_msg = store.is_protected_target(queued.disk_id, queued.partition_id)
-                if is_prot:
+            if queued.action in self.destructive_actions or queued.action in {"Change Drive Letter", "Hide Partition"}:
+                check_targets = (
+                    self._collect_overwritten_targets(queued)
+                    if queued.action in self.destructive_actions
+                    else [(queued.disk_id, queued.partition_id)]
+                )
+                blocked_msg = ""
+                for t_disk, t_part in check_targets:
+                    is_prot, prot_msg = store.is_protected_target(t_disk, t_part)
+                    if is_prot:
+                        blocked_msg = f"Blocked destructive action on protected volume: {prot_msg}"
+                        break
+                    disk_obj, _, _ = store._find_disk_and_partition(t_disk, t_part)
+                    if (
+                        queued.action in self.destructive_actions
+                        and disk_obj
+                        and disk_obj.get("is_physical")
+                        and not (queued.params or {}).get("confirm_physical")
+                    ):
+                        blocked_msg = f"Physical drive destructive protection active for {t_disk or t_part}; explicit confirmation required."
+                        break
+                if blocked_msg:
                     result = {
                         "operation_id": queued.operation_id,
                         "success": False,
-                        "message": f"Blocked destructive action on protected volume: {prot_msg}",
-                        "action": queued.action,
-                        "status": "failed",
-                        "started_at": started_at,
-                        "ended_at": time.time(),
-                    }
-                    results.append(result)
-                    queued.status = "failed"
-                    if status_callback:
-                        status_callback(result["message"], True)
-                    continue
-
-                disk_obj, _, _ = store._find_disk_and_partition(queued.disk_id, queued.partition_id)
-                if disk_obj and disk_obj.get("is_physical") and not (queued.params or {}).get("confirm_physical"):
-                    result = {
-                        "operation_id": queued.operation_id,
-                        "success": False,
-                        "message": f"Physical drive destructive protection active for {queued.disk_id}; explicit confirmation required.",
+                        "message": blocked_msg,
                         "action": queued.action,
                         "status": "failed",
                         "started_at": started_at,

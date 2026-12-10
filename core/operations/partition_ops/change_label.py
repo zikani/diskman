@@ -3,7 +3,9 @@ import os
 import platform
 import ctypes
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
+from ...disk_store import DiskStateStore
 from ...utils import is_admin
+from ...windows_disk_engine import WindowsDiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +32,15 @@ class ChangeLabelOperation(BaseOperation):
                 return cancelled
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
+            store = DiskStateStore.get_instance()
+            disk, _, _ = store._find_disk_and_partition("", self.partition_id)
+            img_path = disk.get("image_path") if disk else None
+            is_win_phys = (
+                platform.system() == 'Windows'
+                and not (img_path and os.path.isfile(img_path) and not WindowsDiskEngine.is_physical_drive_path(img_path))
+            )
 
-            if not safe_mode and platform.system() == 'Windows':
+            if not safe_mode and is_win_phys:
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real label change")
                 drive_root = self.partition_id if self.partition_id.endswith("\\") else f"{self.partition_id}\\"

@@ -1207,6 +1207,10 @@ class DiskClonePage(QWidget):
         self.refresh_disks()
         self.cloneCompleted.emit(src_dev, dst_dev, result)
 
+    def cleanup(self):
+        if self._clone_worker is not None and self._clone_worker.isRunning():
+            self._clone_worker.wait(800)
+
 
 class _RecoveryScanWorker(QThread):
     progressUpdated = pyqtSignal(int, str)
@@ -1415,6 +1419,10 @@ class PartitionRecoveryPage(QWidget):
             scan_type = "full" if "Deep" in self.mode_combo.currentText() else "quick"
             self.recoverQueued.emit(disk_dev, scan_type)
 
+    def cleanup(self):
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(800)
+
 
 class _BootableBuildWorker(QThread):
     progressUpdated = pyqtSignal(int, str)
@@ -1576,3 +1584,7 @@ class BootableMediaPage(QWidget):
         out_path = result.get("data", {}).get("output_path") or self.target_input.text().strip()
         self.status_lbl.setText(result.get("message", f"Bootable media created at {out_path}."))
         self.mediaAction.emit(self._media_type, out_path)
+
+    def cleanup(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(800)

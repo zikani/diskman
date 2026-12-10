@@ -43,12 +43,24 @@ class PartitionManagerService:
         partition = self.get_partition_by_label(disk_device, partition_label)
         return partition.get('type', 'Unknown') if partition else 'Unknown'
     
+    def is_disk_protected(self, disk_device: str) -> bool:
+        """Check if any partition on disk_device is a protected OS/system volume."""
+        for disk in self.load_disks():
+            if getattr(disk, "device", None) == disk_device:
+                if getattr(disk, "is_host_protected", False):
+                    return True
+                for partition in getattr(disk, "partitions", []) or []:
+                    if partition.get("system", False):
+                        return True
+        return False
+
     def determine_operation_availability(self, disk_device: str, partition_label: str, 
                                          partition_type: str) -> Dict[str, bool]:
         """Determine which operations are available for a given partition."""
         is_unallocated = (partition_type == "Unallocated")
         is_primary_or_logical = (partition_type in ["Primary", "Logical"])
         is_system_partition = self.is_system_partition(disk_device, partition_label)
+        disk_protected = is_system_partition or self.is_disk_protected(disk_device)
         
         return {
             "Create Partition": is_unallocated,
@@ -57,13 +69,13 @@ class PartitionManagerService:
             "Resize / Move": is_primary_or_logical or is_unallocated,
             "Extend/Shrink": is_primary_or_logical,
             "Delete Partition": is_primary_or_logical and not is_system_partition,
-            "Delete All": not is_system_partition,
+            "Delete All": not disk_protected,
             "Merge": is_primary_or_logical,
             "Format Partition": is_primary_or_logical and not is_system_partition,
-            "Change Label": is_primary_or_logical,
-            "Change Drive Letter": is_primary_or_logical,
+            "Change Label": is_primary_or_logical and not is_system_partition,
+            "Change Drive Letter": is_primary_or_logical and not is_system_partition,
             "Primary to Logical": is_primary_or_logical and not is_system_partition,
-            "Change Cluster Size": is_primary_or_logical,
+            "Change Cluster Size": is_primary_or_logical and not is_system_partition,
             "Check File System": is_primary_or_logical,
             "Defragment": is_primary_or_logical,
             "Set Active": is_primary_or_logical and not is_system_partition,
@@ -73,10 +85,10 @@ class PartitionManagerService:
             "Wipe Partition": is_primary_or_logical and not is_system_partition,
             "Recover Partition": True,
             "Clone Disk": True,
-            "Initialize Disk": True,
-            "Rebuild MBR": True,
+            "Initialize Disk": not disk_protected,
+            "Rebuild MBR": not disk_protected,
             "Surface Test": True,
-            "Wipe Disk": not is_system_partition
+            "Wipe Disk": not disk_protected
         }
     
     def add_pending_operation(self, operation_name: str, disk_device: str, 

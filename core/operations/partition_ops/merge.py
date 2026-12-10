@@ -2,11 +2,10 @@ import logging
 import os
 import platform
 import shutil
-import subprocess
-import tempfile
 from ..base_operation import BaseOperation, OperationResult, OperationStatus
 from ...utils import is_admin
 from ...disk_store import DiskStateStore
+from ...windows_disk_engine import WindowsDiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -40,31 +39,36 @@ class MergePartitionsOperation(BaseOperation):
                 return cancelled
 
             safe_mode = os.environ.get("DISKMAN_SAFE_MODE") == "1"
+            store = DiskStateStore.get_instance()
+            disk, _, src_p = store._find_disk_and_partition("", self.source_partition_id)
+            _, _, dst_p = store._find_disk_and_partition("", self.target_partition_id)
+            img_path = disk.get("image_path") if disk else None
+            is_win_phys = (
+                platform.system() == 'Windows'
+                and not (img_path and os.path.isfile(img_path) and not WindowsDiskEngine.is_physical_drive_path(img_path))
+            )
 
-            if not safe_mode and platform.system() == 'Windows':
+            if not safe_mode and is_win_phys:
                 if not is_admin():
                     raise PermissionError("Administrator privileges required for real partition merge")
-                source = self.source_partition_id.replace(":", "").replace("\\", "").strip().upper()
-                target = self.target_partition_id.replace(":", "").replace("\\", "").strip().upper()
-                if cancelled := self._run_step(0.35, f"Deleting secondary volume {source}..."):
+                is_prot, prot_msg = store.is_protected_target(disk["device"] if disk else "", self.target_partition_id)
+                if is_prot:
+                    raise PermissionError(prot_msg)
+                surviving = self.source_partition_id.replace(":", "").replace("\\", "").strip().upper()
+                partner = self.target_partition_id.replace(":", "").replace("\\", "").strip().upper()
+                if cancelled := self._run_step(0.35, f"Deleting secondary volume {partner} and extending {surviving}..."):
                     return cancelled
-                script_content = f"select volume {source}\ndelete volume override\nselect volume {target}\nextend\n"
-                fd, path = tempfile.mkstemp(suffix=".txt", text=True)
-                try:
-                    with os.fdopen(fd, 'w') as tmp:
-                        tmp.write(script_content)
-                    result = subprocess.run(["diskpart", "/s", path], capture_output=True, text=True, check=False)
-                    if result.returncode != 0:
-                        raise RuntimeError(f"Diskpart merge failed: {result.stdout}")
-                finally:
-                    if os.path.exists(path):
-                        os.remove(path)
+                dp_ok, dp_out = WindowsDiskEngine.run_diskpart_script([
+                    f"select volume {partner}",
+                    "delete volume override",
+                    f"select volume {surviving}",
+                    "extend",
+                ])
+                if not dp_ok:
+                    raise RuntimeError(f"Diskpart merge failed: {dp_out}")
             else:
                 # Consolidate any files from partner staging folder into primary partition folder
                 if not safe_mode:
-                    store = DiskStateStore.get_instance()
-                    _, _, src_p = store._find_disk_and_partition("", self.source_partition_id)
-                    _, _, dst_p = store._find_disk_and_partition("", self.target_partition_id)
                     if src_p and dst_p and dst_p.get("mount_point") and src_p.get("mount_point"):
                         mp_src = src_p["mount_point"]
                         mp_dst = dst_p["mount_point"]

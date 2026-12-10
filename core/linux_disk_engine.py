@@ -724,7 +724,12 @@ class LinuxDiskEngine:
                         )
                         next_ebr_lba = ebr_lba + 2048 + l_sectors
                         if l_idx + 1 < len(logicals) and next_ebr_lba < total_sectors - 2048:
-                            next_size_b = max(int(float(logicals[l_idx + 1].get("size_gb", 0.0)) * (1024 ** 3)), 1024 * 1024)
+                            next_lp = logicals[l_idx + 1]
+                            raw_next_sz = next_lp.get("size_bytes")
+                            next_size_b = max(
+                                int(raw_next_sz) if raw_next_sz else int(float(next_lp.get("size_gb", 0.0)) * (1024 ** 3)),
+                                1024 * 1024,
+                            )
                             next_sec = 2048 + max(1, next_size_b // SECTOR_SIZE)
                             struct.pack_into(
                                 "<BBBBBBBBII",
@@ -1640,10 +1645,6 @@ class LinuxDiskEngine:
         vdt[6] = 0x01
 
         # LBA 19 / 20: Minimal L/M Path Tables for root directory
-        l_pt = struct.pack("<BBIBB", 1, 0, 21, 1, 0).ljust(blk_sz, b"\x00")
-        m_pt = struct.pack(">BBHBB", 1, 0, 21, 1, 0).ljust(blk_sz, b"\x00")
-        # Fix L/M path table standard 8-byte record
-        l_pt = struct.pack("<BBIBB", 1, 0, 21, 0, 0)  # placeholder
         l_pt = bytearray(blk_sz)
         struct.pack_into("<BBIHB", l_pt, 0, 1, 0, 21, 1, 0)
         m_pt = bytearray(blk_sz)

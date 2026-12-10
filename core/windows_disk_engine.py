@@ -189,7 +189,8 @@ class WindowsDiskEngine:
                 check=False,
             )
             out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            if proc.returncode != 0:
+            low_out = out.lower()
+            if proc.returncode != 0 or "diskpart has encountered an error" in low_out or "virtual disk service error" in low_out:
                 return False, out or f"diskpart failed with exit code {proc.returncode}"
             return True, out
         except FileNotFoundError:
@@ -799,11 +800,13 @@ class WindowsDiskEngine:
         os.makedirs(os.path.dirname(os.path.abspath(vhd_path)), exist_ok=True)
         size_mb = max(16, int(size_bytes // (1024 * 1024)))
         if platform.system() == "Windows" and cls.is_admin():
+            ps_path = vhd_path.replace("'", "''")
+            style_clean = "GPT" if str(pt_table).upper() == "GPT" else "MBR"
             # 1) Try PowerShell Hyper-V New-VHD + Mount-VHD
             ps = (
-                f"New-VHD -Path '{vhd_path}' -SizeBytes {int(size_bytes)} -Dynamic | Out-Null; "
-                f"$d = Mount-VHD -Path '{vhd_path}' -Passthru | Get-Disk; "
-                f"Initialize-Disk -Number $d.Number -PartitionStyle {pt_style_clean(pt_table)}"
+                f"New-VHD -Path '{ps_path}' -SizeBytes {int(size_bytes)} -Dynamic | Out-Null; "
+                f"$d = Mount-VHD -Path '{ps_path}' -Passthru | Get-Disk; "
+                f"Initialize-Disk -Number $d.Number -PartitionStyle {style_clean}"
             )
             ok, _, err = cls.run_powershell_json(ps, timeout=25)
             if ok and os.path.exists(vhd_path):
@@ -833,7 +836,8 @@ class WindowsDiskEngine:
         if not vhd_path or platform.system() != "Windows":
             return True, "Virtual disk record detached."
         if cls.is_admin():
-            ok, _, _ = cls.run_powershell_json(f"Dismount-VHD -Path '{vhd_path}' -ErrorAction SilentlyContinue", timeout=10)
+            ps_path = vhd_path.replace("'", "''")
+            ok, _, _ = cls.run_powershell_json(f"Dismount-VHD -Path '{ps_path}' -ErrorAction SilentlyContinue", timeout=10)
             if ok:
                 return True, f"Dismounted VHD {vhd_path}."
             dp_ok, _ = cls.run_diskpart_script([
@@ -886,7 +890,7 @@ class WindowsDiskEngine:
             # Try Storage PowerShell Format-Volume first
             ps_args = f"-DriveLetter {letter_only} -FileSystem {fs_clean} -Confirm:$false"
             if label:
-                ps_args += f" -NewFileSystemLabel '{label.replace(chr(39), '')}'"
+                ps_args += f" -NewFileSystemLabel '{label.replace(chr(39), chr(39) * 2)}'"
             if quick:
                 ps_args += " -Full:$false"
             if cluster_size > 0:
