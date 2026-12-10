@@ -173,7 +173,8 @@ The test is executed on Linux but supplies `Disk0` and `C:`. On Linux, `get_all_
 Added tests for:
 1. Preventing explicit `/dev/sda` + `/dev/sdb1` from cross-disk fallback.
 2. Blocking destructive partition-level operations on physical partitions whose geometry is explicitly unverified (even with physical confirmation).
-3. Preserving sub-MiB partition gaps in lsblk-derived geometry.\n4. Refusing to synthesize free-space regions when START data is absent and flagging disk-boundary-truncated ranges.
+3. Preserving sub-MiB partition gaps in lsblk-derived geometry.
+4. Refusing to synthesize free-space regions when START data is absent and flagging disk-boundary-truncated ranges.
 
 ### Scope — preview server
 
