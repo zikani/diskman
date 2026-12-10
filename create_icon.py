@@ -1,11 +1,18 @@
 """
 Script to generate the DiskMan application icon.
 """
-from PIL import Image, ImageDraw
 import os
+try:
+    from PIL import Image, ImageDraw
+except ImportError:  # pragma: no cover - build-time asset helper
+    Image = None
+    ImageDraw = None
+
 
 def create_diskman_icon():
     """Create a multi-resolution ICO file for DiskMan."""
+    if Image is None or ImageDraw is None:
+        raise RuntimeError("Pillow is required to regenerate diskman.ico")
     # Create a high-resolution icon (256x256)
     size = 256
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
