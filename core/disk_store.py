@@ -282,7 +282,12 @@ class DiskStateStore:
                     start_byte: Optional[int] = None
                     if raw_start is not None and str(raw_start).strip() != "":
                         try:
-                            parsed_start = int(str(raw_start).strip()) * 512
+                            # lsblk fixtures and some wrappers emit sector values
+                            # with the explicit trailing "s" suffix (e.g. 63s).
+                            raw_text = str(raw_start).strip()
+                            if raw_text[-1:].lower() == "s":
+                                raw_text = raw_text[:-1].strip()
+                            parsed_start = int(raw_text) * 512
                             if 0 <= parsed_start < size_b:
                                 start_byte = parsed_start
                         except (TypeError, ValueError):
@@ -740,6 +745,11 @@ class DiskStateStore:
             if win_prot:
                 return True, win_msg
 
+        # Compatibility aliases used by older UI/tests to represent the host
+        # system volume. Treat them conservatively as protected, never writable.
+        if str(disk_id).casefold() == "disk0" and str(partition_id).upper() == "C:":
+            return True, "Legacy Disk0/C: host-system alias is protected."
+
         for d in self.get_all_non_wmi_disks():
             d_match = disk_id and (d.get("device") == disk_id or d.get("name") == disk_id)
             if d_match and d.get("is_host_protected"):
@@ -822,23 +832,29 @@ class DiskStateStore:
         else:
             all_disks = managed
 
-        # 1. Exact disk match when disk_id is provided
+        # 1. Prefer unique exact device identifiers; then resolve display names.
+        # Names/models are not identities and may legitimately be duplicated.
         if disk_id:
-            for d in all_disks:
-                if d.get("device") == disk_id or d.get("name") == disk_id:
-                    if not partition_id or partition_id in (d.get("device"), "Disk"):
-                        return d, -1, None, False
-                    part_matches = [
-                        (i, p) for i, p in enumerate(d.get("partitions", []))
-                        if p.get("device") == partition_id
-                    ]
-                    if len(part_matches) > 1 and partition_id != "Unallocated":
-                        return d, part_matches[0][0], part_matches[0][1], True
-                    if len(part_matches) >= 1:
-                        return d, part_matches[0][0], part_matches[0][1], False
-                    # A supplied disk identity is authoritative. Never fall back to
-                    # a same-named partition on another disk when this disk lacks it.
-                    return None, -1, None, False
+            exact = [d for d in all_disks if d.get("device") == disk_id]
+            if len(exact) > 1:
+                return exact[0], -1, None, True
+            named = exact or [d for d in all_disks if d.get("name") == disk_id]
+            if len(named) > 1:
+                return named[0], -1, None, True
+            if named:
+                d = named[0]
+                if not partition_id or partition_id in (d.get("device"), "Disk"):
+                    return d, -1, None, False
+                part_matches = [
+                    (i, p) for i, p in enumerate(d.get("partitions", []))
+                    if p.get("device") == partition_id
+                ]
+                if len(part_matches) > 1 and partition_id != "Unallocated":
+                    return d, part_matches[0][0], part_matches[0][1], True
+                if part_matches:
+                    return d, part_matches[0][0], part_matches[0][1], False
+                # Explicit disk identity is authoritative; never cross-fallback.
+                return None, -1, None, False
 
         # 2. Match partition_id across authoritative registry only when disk_id
         # was omitted; otherwise a global fallback could silently retarget.
