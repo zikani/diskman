@@ -116,11 +116,24 @@ class TestSettingsAndUI(unittest.TestCase):
         self.assertFalse(any("304.53" in txt for txt in text_blobs))
         self.assertFalse(any("299.40" in txt for txt in text_blobs))
 
-        perf = PerformanceService(DiskManager())
-        health_dlg = DiskHealthDialog(disks=[disk], initial_disk_device=disk.device, performance_service=perf)
-        self.assertEqual(health_dlg.status_val_lbl.text(), "Unavailable")
-        self.assertEqual(health_dlg.temp_val_lbl.text(), "Unavailable")
-        self.assertNotIn("41°C", health_dlg.temp_val_lbl.text())
+        unavailable_report = {
+            "available": False,
+            "elevation_required": False,
+            "reason": "No device telemetry in deterministic UI fixture.",
+            "temperature_c": None,
+            "attributes": [],
+            "health_status": "Unavailable",
+        }
+        # UI presentation tests should not depend on whether the ephemeral CI
+        # runner happens to expose a physical disk temperature sensor.
+        with patch.object(DiskManager, "get_smart_report", return_value=unavailable_report):
+            perf = PerformanceService(DiskManager())
+            health_dlg = DiskHealthDialog(
+                disks=[disk], initial_disk_device=disk.device, performance_service=perf
+            )
+            self.assertEqual(health_dlg.status_val_lbl.text(), "Unavailable")
+            self.assertEqual(health_dlg.temp_val_lbl.text(), "Unavailable")
+            self.assertNotIn("41°C", health_dlg.temp_val_lbl.text())
 
         surf = SurfaceTestDialog(target_name="UnknownTarget", total_bytes=0, disk_id="NonexistentDisk")
         surf._stop_worker()
@@ -128,12 +141,21 @@ class TestSettingsAndUI(unittest.TestCase):
         self.assertNotEqual(surf._stat_vals["Total sectors:"].text(), "63,864,217")
 
     def test_performance_page_and_bootable_media_no_mock_strings(self):
-        perf_page = PerformancePage()
-        try:
-            self.assertEqual(perf_page._stat_labels["Temperature"].text(), "Unavailable")
-            self.assertTrue(hasattr(perf_page, "retry_elev_btn"))
-        finally:
-            perf_page._timer.stop()
+        unavailable_report = {
+            "available": False,
+            "elevation_required": False,
+            "reason": "No device telemetry in deterministic UI fixture.",
+            "temperature_c": None,
+            "attributes": [],
+            "health_status": "Unavailable",
+        }
+        with patch.object(DiskManager, "get_smart_report", return_value=unavailable_report):
+            perf_page = PerformancePage()
+            try:
+                self.assertEqual(perf_page._stat_labels["Temperature"].text(), "Unavailable")
+                self.assertTrue(hasattr(perf_page, "retry_elev_btn"))
+            finally:
+                perf_page._timer.stop()
 
         boot_page = BootableMediaPage()
         self.assertNotIn("SanDisk Ultra 32GB", boot_page.target_input.text())
