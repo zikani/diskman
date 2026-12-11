@@ -813,11 +813,13 @@ class WindowsDiskEngine:
         return bytes(footer)
 
     @classmethod
-    def create_and_attach_vhd(cls, vhd_path: str, size_bytes: int, pt_table: str = "GPT") -> Tuple[bool, str]:
+    def create_and_attach_vhd(
+        cls, vhd_path: str, size_bytes: int, pt_table: str = "GPT", mount_os: bool = True
+    ) -> Tuple[bool, str]:
         """Provision a Windows VHD/VHDX via New-VHD+Mount-VHD, DiskPart, or sparse Fixed VHD fallback."""
         os.makedirs(os.path.dirname(os.path.abspath(vhd_path)), exist_ok=True)
         size_mb = max(16, int(size_bytes // (1024 * 1024)))
-        if platform.system() == "Windows" and cls.is_admin():
+        if mount_os and platform.system() == "Windows" and cls.is_admin():
             ps_path = vhd_path.replace("'", "''")
             style_clean = "GPT" if str(pt_table).upper() == "GPT" else "MBR"
             # 1) Try PowerShell Hyper-V New-VHD + Mount-VHD
