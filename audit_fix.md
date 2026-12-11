@@ -183,3 +183,16 @@ Remote preview/VNC service and `start_vnc.js` remain deliberately excluded from 
 ### Validation
 
 Changes were applied through GitHub's repository API. I could not execute the test suite or platform CI in this environment; **tests are added, not claimed passing**. Review CI before merge, and do not test destructive paths against real disks.
+
+
+## CI failure remediation — PR #3
+
+Reviewed the failing GitHub Actions run (run 19, commit `f3db0e68211e28ef288c08600be8576a09d57317`). Syntax and pylint passed; the unit-test step failed with six assertions across the Linux matrix:
+
+- duplicate display-name lookup returned non-ambiguous: resolver now prefers exact device IDs and explicitly reports duplicate display-name matches as ambiguous;
+- lsblk `START` value `63s` was rejected: parser now accepts the sector suffix and converts sectors to bytes;
+- legacy `Disk0/C:` host-root alias was unresolved before protection could be reported: this legacy alias now fails closed as protected;
+- disk telemetry inherited a global hwmon/thermal-zone temperature (49°C) for a device-specific/nonexistent probe: device-targeted probes now only use that device's sysfs hwmon path; global thermal sensors are reserved for unscoped probes;
+- two UI tests assumed hosted CI would have no hardware sensor: their unavailable-state rendering is now tested with an explicit unavailable telemetry fixture, avoiding machine-dependent expectations.
+
+PR #3 adds these fixes and is running the full configured matrix. This entry does not assert green CI; check the Actions result before merging.
