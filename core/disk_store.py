@@ -282,7 +282,8 @@ class DiskStateStore:
                     start_byte: Optional[int] = None
                     if raw_start is not None and str(raw_start).strip() != "":
                         try:
-                            parsed_start = int(str(raw_start).strip()) * 512
+                            start_text = str(raw_start).strip().rstrip("sS").strip()
+                            parsed_start = int(start_text) * 512
                             if 0 <= parsed_start < size_b:
                                 start_byte = parsed_start
                         except (TypeError, ValueError):
@@ -308,6 +309,8 @@ class DiskStateStore:
                         except OSError as exc:
                             logger.debug("disk_usage failed on %s: %s", mp, exc)
                     clamped_sz = min(c_sz, size_b - start_byte) if start_byte is not None else min(c_sz, size_b)
+                    if not (mp and os.path.exists(mp)):
+                        c_free = max(0, clamped_sz - c_used)
                     part_kind = "Primary"
                     if start_byte is not None and any(es <= start_byte < ee for es, ee in extended_spans):
                         part_kind = "Logical"
@@ -642,10 +645,13 @@ class DiskStateStore:
         idx = len(self._state.get("managed_disks", [])) + 2
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
         if platform.system() == "Windows":
-            ext = "vhdx" if WindowsDiskEngine.is_admin() else "vhd"
+            headless_ci = bool(os.environ.get("CI") or os.environ.get("QT_QPA_PLATFORM") == "offscreen")
+            ext = "vhdx" if (WindowsDiskEngine.is_admin() and not headless_ci) else "vhd"
             img_path = os.path.join(_disks_dir(), f"vhdx_{idx}_{safe_name}.{ext}")
             if not os.path.exists(img_path):
-                WindowsDiskEngine.create_and_attach_vhd(img_path, total_bytes, pt_table=pt_table)
+                WindowsDiskEngine.create_and_attach_vhd(
+                    img_path, total_bytes, pt_table=pt_table, mount_os=(not headless_ci)
+                )
         else:
             img_path = self._ensure_sparse_image(f"vhdx_{idx}_{safe_name}.img", total_bytes)
         alloc_bytes = total_bytes - DEFAULT_FIRST_OFFSET
@@ -703,9 +709,15 @@ class DiskStateStore:
         managed = self._state.get("managed_disks", [])
         target_idx = -1
         for idx, d in enumerate(managed):
-            if d.get("device") == disk_id or d.get("name") == disk_id:
+            if d.get("device") == disk_id:
                 target_idx = idx
                 break
+        if target_idx < 0:
+            name_hits = [idx for idx, d in enumerate(managed) if d.get("name") == disk_id]
+            if len(name_hits) > 1:
+                return False, f"Ambiguous virtual disk display name '{disk_id}'; select by device ID."
+            if len(name_hits) == 1:
+                target_idx = name_hits[0]
         if target_idx < 0:
             return False, f"Disk {disk_id} was not found in attached workspace disks."
 
@@ -740,10 +752,15 @@ class DiskStateStore:
             if win_prot:
                 return True, win_msg
 
-        for d in self.get_all_non_wmi_disks():
-            d_match = disk_id and (d.get("device") == disk_id or d.get("name") == disk_id)
+        all_disks = self.get_all_non_wmi_disks()
+        has_exact_device = any(disk_id and d.get("device") == disk_id for d in all_disks)
+        for d in all_disks:
+            d_match = disk_id and (
+                d.get("device") == disk_id
+                or (not has_exact_device and d.get("name") == disk_id)
+            )
             if d_match and d.get("is_host_protected"):
-                if not partition_id or partition_id == disk_id:
+                if not partition_id or partition_id == disk_id or partition_id == d.get("device"):
                     return True, f"Host disk {d.get('name', disk_id)} is protected."
             for p in d.get("partitions", []):
                 if partition_id and p.get("device") == partition_id:
@@ -822,23 +839,34 @@ class DiskStateStore:
         else:
             all_disks = managed
 
-        # 1. Exact disk match when disk_id is provided
+        # 1. Exact device ID match first; display name only if unique across all disks
         if disk_id:
-            for d in all_disks:
-                if d.get("device") == disk_id or d.get("name") == disk_id:
-                    if not partition_id or partition_id in (d.get("device"), "Disk"):
-                        return d, -1, None, False
-                    part_matches = [
-                        (i, p) for i, p in enumerate(d.get("partitions", []))
-                        if p.get("device") == partition_id
-                    ]
-                    if len(part_matches) > 1 and partition_id != "Unallocated":
-                        return d, part_matches[0][0], part_matches[0][1], True
-                    if len(part_matches) >= 1:
-                        return d, part_matches[0][0], part_matches[0][1], False
-                    # A supplied disk identity is authoritative. Never fall back to
-                    # a same-named partition on another disk when this disk lacks it.
-                    return None, -1, None, False
+            dev_matches = [d for d in all_disks if d.get("device") == disk_id]
+            matched_disk: Optional[Dict] = None
+            if len(dev_matches) > 1:
+                return dev_matches[0], -1, None, True
+            if len(dev_matches) == 1:
+                matched_disk = dev_matches[0]
+            else:
+                name_matches = [d for d in all_disks if d.get("name") == disk_id]
+                if len(name_matches) > 1:
+                    return name_matches[0], -1, None, True
+                if len(name_matches) == 1:
+                    matched_disk = name_matches[0]
+            if matched_disk is not None:
+                if not partition_id or partition_id in (matched_disk.get("device"), "Disk"):
+                    return matched_disk, -1, None, False
+                part_matches = [
+                    (i, p) for i, p in enumerate(matched_disk.get("partitions", []))
+                    if p.get("device") == partition_id
+                ]
+                if len(part_matches) > 1 and partition_id != "Unallocated":
+                    return matched_disk, part_matches[0][0], part_matches[0][1], True
+                if len(part_matches) >= 1:
+                    return matched_disk, part_matches[0][0], part_matches[0][1], False
+                # A supplied disk identity is authoritative. Never fall back to
+                # a same-named partition on another disk when this disk lacks it.
+                return None, -1, None, False
 
         # 2. Match partition_id across authoritative registry only when disk_id
         # was omitted; otherwise a global fallback could silently retarget.
