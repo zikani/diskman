@@ -1217,8 +1217,12 @@ class LinuxDiskEngine:
         if base:
             candidates.extend(glob.glob(f"/sys/block/{base}/device/hwmon/hwmon*/temp*_input"))
             candidates.extend(glob.glob(f"/sys/block/{base}/device/hwmon*/temp*_input"))
-        candidates.extend(glob.glob("/sys/class/hwmon/hwmon*/temp*_input"))
-        candidates.extend(glob.glob("/sys/class/thermal/thermal_zone*/temp"))
+        # Global hwmon/thermal-zone readings are CPU/motherboard sensors and
+        # cannot safely be attributed to an arbitrary disk. Only use them for an
+        # explicitly system-wide probe; a device-specific probe must stay scoped.
+        if not device_path:
+            candidates.extend(glob.glob("/sys/class/hwmon/hwmon*/temp*_input"))
+            candidates.extend(glob.glob("/sys/class/thermal/thermal_zone*/temp"))
 
         for path in candidates:
             try:
