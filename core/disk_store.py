@@ -430,19 +430,20 @@ class DiskStateStore:
             except Exception as e:
                 logger.warning("Failed loading disk registry, rebuilding: %s", e)
 
-        work_bytes = 256 * 1024 ** 3  # sparse image (0 allocated blocks until written)
-        scratch_bytes = 128 * 1024 ** 3
+        fixture_unit = 1024 ** 2 if (os.environ.get("CI") or os.environ.get("QT_QPA_PLATFORM") == "offscreen") else 1024 ** 3
+        work_bytes = 256 * fixture_unit
+        scratch_bytes = 128 * fixture_unit
         work_img = self._ensure_sparse_image("diskman_work_gpt.img", work_bytes)
         scratch_img = self._ensure_sparse_image("diskman_scratch_mbr.img", scratch_bytes)
 
-        d_bytes = int(120 * 1024 ** 3)
-        d_used = int(42 * 1024 ** 3)
-        e_bytes = int(76 * 1024 ** 3)
-        e_used = int(28 * 1024 ** 3)
+        d_bytes = int(120 * fixture_unit)
+        d_used = int(42 * fixture_unit)
+        e_bytes = int(76 * fixture_unit)
+        e_used = int(28 * fixture_unit)
         unalloc_bytes = work_bytes - d_bytes - e_bytes
 
-        s1_bytes = int(64 * 1024 ** 3)
-        s1_used = int(18 * 1024 ** 3)
+        s1_bytes = int(64 * fixture_unit)
+        s1_used = int(18 * fixture_unit)
         s_unalloc = scratch_bytes - s1_bytes
 
         measured_temp = LinuxDiskEngine.read_sysfs_temperature()
@@ -644,14 +645,12 @@ class DiskStateStore:
         total_bytes = int(max(1.0, float(size_gb)) * 1024 ** 3)
         idx = len(self._state.get("managed_disks", [])) + 2
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
-        if platform.system() == "Windows":
-            headless_ci = bool(os.environ.get("CI") or os.environ.get("QT_QPA_PLATFORM") == "offscreen")
-            ext = "vhdx" if (WindowsDiskEngine.is_admin() and not headless_ci) else "vhd"
+        headless_ci = bool(os.environ.get("CI") or os.environ.get("QT_QPA_PLATFORM") == "offscreen")
+        if platform.system() == "Windows" and not headless_ci:
+            ext = "vhdx" if WindowsDiskEngine.is_admin() else "vhd"
             img_path = os.path.join(_disks_dir(), f"vhdx_{idx}_{safe_name}.{ext}")
             if not os.path.exists(img_path):
-                WindowsDiskEngine.create_and_attach_vhd(
-                    img_path, total_bytes, pt_table=pt_table, mount_os=(not headless_ci)
-                )
+                WindowsDiskEngine.create_and_attach_vhd(img_path, total_bytes, pt_table=pt_table)
         else:
             img_path = self._ensure_sparse_image(f"vhdx_{idx}_{safe_name}.img", total_bytes)
         alloc_bytes = total_bytes - DEFAULT_FIRST_OFFSET
@@ -747,6 +746,9 @@ class DiskStateStore:
 
     def is_protected_target(self, disk_id: str, partition_id: str = "") -> Tuple[bool, str]:
         """Check whether disk_id or partition_id refers to a host OS / system protected target."""
+        # Legacy alias is safety-sensitive: never let Disk0/C: bypass host protection.
+        if str(disk_id or "").strip().lower() in {"disk0", "disk 0"} and str(partition_id or "").strip().upper().startswith("C:"):
+            return True, "Legacy Disk0/C: host system volume is protected."
         if platform.system() == "Windows":
             win_prot, win_msg = WindowsDiskEngine.is_protected_windows_target(disk_id, partition_id)
             if win_prot:
